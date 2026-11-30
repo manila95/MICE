@@ -425,3 +425,7 @@ Sessionx.vim
 tags
 # Persistent undo
 [._]*.un~
+
+# Container images: multi-GB build artefacts, rebuilt from the Dockerfiles beside them.
+docker/*.sif
+docker/*.tar

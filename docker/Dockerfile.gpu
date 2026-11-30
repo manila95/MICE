@@ -1,0 +1,124 @@
+# Dockerfile for MICE + the batched GPU Safety-Gymnasium (mujoco_warp), for cluster .sif builds.
+#
+# Same contract as docker/Dockerfile: the image carries *only* third-party dependencies, and the
+# MICE checkout is bind-mounted at run time rather than COPYed in. Nothing named `omnisafe` or
+# `safety_gymnasium_gpu` is installed here, so the mount is the only candidate for both imports.
+#
+# This is NOT the CPU image with CUDA torch swapped in. It is the other conda env: mujoco_warp
+# needs MuJoCo 3.x, while the CPU image pins mujoco==2.3.3 through safety-gymnasium 1.0.0. The two
+# cannot coexist in one interpreter, which is why there are two images.
+#
+# Build:
+#   docker build -t mice:gpu -f MICE/docker/Dockerfile.gpu MICE/docker
+#   apptainer build MICE/docker/mice_gpu.sif docker-daemon://mice:gpu
+#
+# Run (needs --nv so the host's libcuda reaches warp):
+#   GPUS=all SIF=docker/mice_gpu.sif docker/run_sif.sh \
+#       python experiments/train_mice.py --algo SACLag --env-id SafetyPointGoal1-v0 \
+#           --gpu-env true --total-steps 3000000 --device cuda:0
+#
+# Versions are the set verified on the `safety_gpu` conda env, recorded in
+# envs/safety_gymnasium_gpu/README.md. Three of them are load-bearing rather than incidental:
+#   * warp-lang must stay at 1.14.0 -- mujoco_warp 3.6.0's kernels fail to compile under 1.19.
+#   * gymnasium must stay at 0.28.1 -- >= 1.0 removed wrappers.compatibility and
+#     wrappers.autoreset, both imported at module scope by safety_gymnasium.
+#   * safety-gymnasium comes from the montrealrobotics fork, NOT upstream Farama and NOT PyPI: the
+#     hazard-count-task branch adds GoalHazards1, which env_cfgs.hazards_num selects.
+FROM python:3.10-slim-bookworm
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    # Headless MuJoCo: render through OSMesa, since there is no display in the container.
+    MUJOCO_GL=osmesa \
+    PYOPENGL_PLATFORM=osmesa
+
+# libosmesa6 / libgl1 / libglew are MuJoCo's software-rendering path; patchelf is needed when
+# mujoco builds its extension. build-essential also gives warp's CPU backend a toolchain, so
+# device='cpu' works in here for a GPU-less debug run.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        git \
+        libosmesa6-dev \
+        libgl1 \
+        libglx-mesa0 \
+        libglew-dev \
+        libglfw3 \
+        libxrandr2 libxinerama1 libxcursor1 libxi6 \
+        patchelf \
+    && rm -rf /var/lib/apt/lists/*
+
+# CUDA torch is the point of this image, so cu128 is the default here rather than an opt-in.
+# warp-lang carries its own CUDA toolkit for JIT and reaches the driver through libcuda.so.1 from
+# the host, which is what `apptainer --nv` / `docker --gpus` bind in -- hence a slim base rather
+# than a full nvidia/cuda one.
+ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cu128
+RUN python -m pip install --upgrade pip setuptools wheel && \
+    python -m pip install --index-url "${TORCH_INDEX_URL}" torch
+
+# The simulation stack. numpy 2.x is correct HERE (unlike the CPU image's 1.23.5): mujoco 3.6 is
+# built against the numpy 2 ABI.
+RUN python -m pip install \
+        "numpy==2.2.6" \
+        "mujoco==3.6.0" \
+        "mujoco-warp==3.6.0" \
+        "warp-lang==1.14.0" \
+        "gymnasium==0.28.1" \
+        "pettingzoo==1.23.1" \
+        "pygame" \
+        "xmltodict>=0.13.0" \
+        "pyyaml>=6.0" \
+        "imageio>=2.27.0"
+
+# --no-deps on both: gymnasium-robotics would pull a newer gymnasium, and safety-gymnasium's own
+# setup pins mujoco==2.3.3, which would undo the line above. A fixed commit, not a branch tip, so
+# the image is reproducible if the branch moves.
+ARG SAFETY_GYM_REPO=https://github.com/montrealrobotics/safety-gymnasium.git
+ARG SAFETY_GYM_REF=9a2a1e7
+RUN python -m pip install --no-deps "gymnasium-robotics==1.2.2" && \
+    git clone "${SAFETY_GYM_REPO}" /opt/safety-gymnasium && \
+    git -C /opt/safety-gymnasium checkout --detach "${SAFETY_GYM_REF}" && \
+    python -m pip install --no-deps -e /opt/safety-gymnasium
+
+# What MICE itself imports at run time, beyond the simulator.
+RUN python -m pip install \
+        "scipy>=1.10" \
+        "typing-extensions>=4.0.0" \
+        "tensorboard>=2.8.0" \
+        "wandb>=0.13.0" \
+        "matplotlib>=3.7.1" \
+        "seaborn>=0.12.2" \
+        "pandas>=1.5.3" \
+        "moviepy>=1.0.0" \
+        "pillow" \
+        "typer[all]>=0.7.0" \
+        "rich" \
+        "tqdm" \
+        "requests" \
+        "joblib" \
+        "gdown>=4.6.0" \
+        "pytest" \
+        "pytorch-lightning" \
+        "gpytorch" \
+        "cvxopt"
+
+# Run as the host user so anything written into the bind mount stays owned by them. Apptainer
+# ignores this and runs as the invoking user anyway; it matters only for `docker run`.
+ARG UID=1007
+ARG GID=1007
+RUN groupadd -g "${GID}" mice 2>/dev/null || true && \
+    useradd -m -u "${UID}" -g "${GID}" -s /bin/bash mice 2>/dev/null || true
+
+# Both are bind-mounted at run time. envs/safety_gymnasium_gpu has to be on the path explicitly:
+# it is a package *inside* the repo, not at its root, and it is deliberately not pip-installed so
+# that host edits take effect with no rebuild.
+ENV PYTHONPATH=/workspace/MICE:/workspace/MICE/envs/safety_gymnasium_gpu \
+    # warp JITs kernels on first use and caches them; without a writable HOME this is read-only
+    # and every run pays the compile again. run_sif.sh binds a cache dir over this.
+    WARP_CACHE_PATH=/tmp/warp_cache
+WORKDIR /workspace/MICE
+USER ${UID}:${GID}
+
+CMD ["python", "-c", "import torch, warp, mujoco, safety_gymnasium; print('mice:gpu ok')"]

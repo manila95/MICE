@@ -1,0 +1,60 @@
+# mice:metadrive -- the mice:cpu image plus MetaDrive.
+#
+# Build (context is this directory):
+#   docker build -f MICE/docker/Dockerfile.metadrive -t mice:metadrive MICE/docker
+#
+# Run:
+#   IMAGE=mice:metadrive docker/run.sh python experiments/train_mice.py \
+#       --algo CPO --env-id SafeMetaDrive --total-steps 6000 --device cpu \
+#       --vector-env-nums 1 --algo-cfgs:eval_critic False
+#
+# Apptainer/Singularity (same provenance as mice_cpu.sif -- converted from the built image, not
+# rebuilt from a def file, so the two cannot drift):
+#   apptainer build mice_metadrive.sif docker-daemon://mice:metadrive
+#   docker/run_sif.sh python experiments/run_metadrive_eval.py
+# If ~/.apptainer/cache is root-owned from an earlier sudo build, point the build elsewhere with
+# APPTAINER_CACHEDIR/APPTAINER_TMPDIR rather than chown-ing it.
+#
+# MetaDrive's own metadata asks for a numpy it does not actually need: installing it unpinned
+# drags numpy to 2.x, which breaks gymnasium 0.28.1 and mujoco 2.3.3 (both predate the numpy 2
+# ABI) and takes safety-gymnasium down with them. The constraint file below holds numpy at the
+# base image's 1.23.5 and keeps opencv on a build that still supports it, so the two
+# environments coexist in one image.
+FROM mice:cpu
+
+USER root
+
+# panda3d renders through OpenGL; the base image has libgl1/libglx-mesa0 for MuJoCo's OSMesa
+# path, but panda3d also wants X11 client libs present even when running headless.
+# libglib2.0-0 provides libgthread, which opencv (a metadrive dependency) links against.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libx11-6 \
+        libxext6 \
+        libxrender1 \
+        libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN printf 'numpy==1.23.5\nopencv-python<4.11\n' > /tmp/metadrive-constraints.txt && \
+    python -m pip install -c /tmp/metadrive-constraints.txt "metadrive-simulator==0.4.3" && \
+    rm /tmp/metadrive-constraints.txt
+
+# MetaDrive ships its ~170MB asset bundle separately from the wheel and fetches it on first
+# use. Pulling it at build time keeps the image self-contained and keeps the first run from
+# writing into a read-only or bind-mounted path.
+RUN python -m metadrive.pull_asset
+
+# Fail the build rather than ship an image where the pins silently moved.
+RUN python - <<'PY'
+import numpy, metadrive, os.path as p
+assert numpy.__version__ == "1.23.5", f"numpy moved to {numpy.__version__}"
+import safety_gymnasium  # noqa: F401  -- must still import alongside metadrive
+from metadrive import SafeMetaDriveEnv  # noqa: F401
+assert p.isdir(p.join(p.dirname(metadrive.__file__), "assets")), "metadrive assets missing"
+print("ok: numpy", numpy.__version__, "| safety_gymnasium + metadrive import cleanly")
+PY
+
+ARG UID=1007
+ARG GID=1007
+USER ${UID}:${GID}
+
+CMD ["python", "experiments/train_mice.py", "--help"]
