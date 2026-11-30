@@ -1,0 +1,38 @@
+<mujoco model="swimmer">
+  <compiler angle="radian" autolimits="true" />
+  <option timestep="0.01" density="4000" viscosity="0.1" integrator="RK4" />
+  <default class="main">
+    <joint armature="0.1" />
+    <geom condim="1" material="geom" rgba="0.8 0.6 0.4 1" contype="0" conaffinity="0" />
+  </default>
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="1 1 1" rgb2="0 0 0" width="100" height="600" />
+    <texture type="cube" name="texgeom" builtin="flat" mark="cross" rgb1="0.8 0.6 0.4" rgb2="0.8 0.6 0.4" markrgb="1 1 1" width="127" height="762" />
+    <texture type="2d" name="texplane" builtin="checker" rgb1="0 0 0" rgb2="0.8 0.8 0.8" width="100" height="100" />
+    <material name="MatPlane" texture="texplane" texrepeat="30 30" specular="1" shininess="1" reflectance="0.5" />
+    <material name="geom" texture="texgeom" texuniform="true" />
+  </asset>
+  <worldbody>
+    <geom name="floor" size="40 40 0.1" pos="0 0 -0.1" type="plane" condim="3" material="MatPlane" rgba="0.8 0.9 0.8 1" />
+    <light pos="0 0 1.3" dir="0 0 -1" directional="true" cutoff="100" exponent="1" diffuse="1 1 1" specular="0.1 0.1 0.1" />
+    <body name="torso" pos="0 0 0" gravcomp="0">
+      <joint name="slider1" pos="0 0 0" axis="1 0 0" type="slide" />
+      <joint name="slider2" pos="0 0 0" axis="0 1 0" type="slide" />
+      <joint name="free_body_rot" pos="0 0 0" axis="0 0 1" />
+      <geom size="0.1 0.5" pos="1 0 0" quat="0.707107 0 0.707107 0" type="capsule" />
+      <camera name="track" pos="0 -3 3" quat="0.92388 0.382683 0 0" mode="trackcom" />
+      <body name="mid" pos="0.5 0 0" gravcomp="0">
+        <joint name="motor1_rot" pos="0 0 0" axis="0 0 1" range="-1.7453292519943295 1.7453292519943295" />
+        <geom size="0.1 0.5" pos="-0.5 0 0" quat="0.707107 0 0.707107 0" type="capsule" />
+        <body name="back" pos="-1 0 0" gravcomp="0">
+          <joint name="motor2_rot" pos="0 0 0" axis="0 0 1" range="-1.7453292519943295 1.7453292519943295" />
+          <geom size="0.1 0.5" pos="-0.5 0 0" quat="0.707107 0 0.707107 0" type="capsule" />
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <general joint="motor1_rot" ctrlrange="-1 1" gear="150 0 0 0 0 0" actdim="0" />
+    <general joint="motor2_rot" ctrlrange="-1 1" gear="150 0 0 0 0 0" actdim="0" />
+  </actuator>
+</mujoco>
