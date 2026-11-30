@@ -156,6 +156,26 @@ class DDPG(BaseAlgo):
             if self._sr_td_ridge
             else 'none'
         )
+        # Barreto et al. (2017) train phi, then freeze it and fit psi on the fixed basis;
+        # SafeDSR (arXiv 2607.24057) does the same at t_freeze=50k. Here phi is
+        # normalize(phi_head(trunk(.))), so pinning phi means pinning BOTH the trunk and
+        # phi_head: freezing phi_head alone would leave phi drifting with the trunk beneath it.
+        # psi_heads stay trainable, which leaves psi a linear map of the frozen trunk features --
+        # i.e. the classical fixed-feature SR setting, at the cost of psi's nonlinearity.
+        self._sr_phi_freeze_steps: int = (
+            int(self._cfgs.model_cfgs.sr_cfgs.get('phi_freeze_steps', 0))
+            if self._sr_td_ridge else 0
+        )
+        self._sr_phi_frozen: bool = False
+        self._env_step: int = 0
+        if self._sr_phi_freeze_steps < 0:
+            raise ValueError(
+                f'sr_cfgs.phi_freeze_steps must be >= 0, got {self._sr_phi_freeze_steps}.')
+        if self._sr_phi_freeze_steps and self._sr_phi_objective != 'reward':
+            raise ValueError(
+                'sr_cfgs.phi_freeze_steps only makes sense with phi_objective "reward": with no '
+                'phi objective there is nothing to freeze that was ever learned.')
+
         if self._sr_phi_objective not in ('none', 'reward'):
             raise ValueError(
                 f'Unknown sr_cfgs.phi_objective "{self._sr_phi_objective}"; '
@@ -373,6 +393,7 @@ class DDPG(BaseAlgo):
                 # update parameters
                 update_start = time.time()
                 if step > self._cfgs.algo_cfgs.start_learning_steps:
+                    self._env_step = step
                     self._update()
                 # if we haven't updated the network, log 0 for the loss
                 else:
@@ -735,11 +756,18 @@ class DDPG(BaseAlgo):
             self._sr_tick = getattr(self, '_sr_tick', 0) + 1
             sr_due = sr_every <= 1 or self._sr_tick % sr_every == 1
 
+            if (
+                self._sr_phi_freeze_steps
+                and not self._sr_phi_frozen
+                and self._env_step >= self._sr_phi_freeze_steps
+            ):
+                self._freeze_phi()
+
             if self._sr_td_ridge and self._sr_readout == 'ridge' and sr_due:
                 # Refresh w_r / w_c before the critic losses consume them, mirroring how the
                 # on-policy path solves the ridge on the fresh batch before its minibatch loop.
                 self._ridge_update_successor_weights(obs, act, reward, cost)
-                if self._sr_phi_objective == 'reward':
+                if self._sr_phi_objective == 'reward' and not self._sr_phi_frozen:
                     # Block-coordinate descent: the solve above fixed w given phi, this step
                     # moves phi given w. Both reduce the same residual ||phi.w - r||^2, the
                     # one the SR identity Q = psi.w integrates over the whole horizon.
@@ -759,6 +787,29 @@ class DDPG(BaseAlgo):
             if self._update_count % self._cfgs.algo_cfgs.policy_delay == 0:
                 self._update_actor(obs)
                 self._actor_critic.polyak_update(self._cfgs.algo_cfgs.polyak)
+
+    def _freeze_phi(self) -> None:
+        """Pin ``phi`` by freezing the trunk and ``phi_head``; leave ``psi_heads`` trainable.
+
+        ``phi = normalize(phi_head(trunk(s, a)))``, so the trunk is what makes ``phi`` move --
+        ``phi_head`` itself never receives a gradient under ``phi_source='trunk'`` anyway. After
+        this, ``phi`` is constant for the rest of training and ``psi`` is fit by TD as a linear
+        map of the frozen trunk features, which is the classical fixed-basis SR setting.
+
+        The ``psi`` TD loss still backpropagates *through* the frozen modules to reach
+        ``psi_heads``; the frozen parameters simply stop accumulating gradients, and both
+        ``clip_grad_norm_`` and the ``use_critic_norm`` penalty already skip them.
+        """
+        trunk = self._actor_critic.sr_trunk
+        trunk.trunk.requires_grad_(False)
+        if getattr(trunk, '_phi_from_trunk', False):
+            trunk.phi_head.requires_grad_(False)
+        self._sr_phi_frozen = True
+        self._logger.log(
+            f'phi frozen at env step {self._env_step} '
+            f'(sr_cfgs.phi_freeze_steps={self._sr_phi_freeze_steps}); '
+            'psi_heads remain trainable.',
+        )
 
     def _ridge_update_successor_weights(
         self,

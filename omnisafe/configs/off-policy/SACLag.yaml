@@ -388,6 +388,17 @@ defaults:
       # with the unit-scale psi TD loss; raise it to make fitting the reward the trunk's
       # priority, lower it to keep the successor recursion in charge.
       phi_loss_coef: 1.0
+      # Freeze phi after this many environment steps; 0 never freezes. Requires
+      # phi_objective: reward -- there is no point pinning a phi that was never learned.
+      # Measured on SafetyPointGoal1-v0: phi's effective rank PEAKS near 50-70k steps
+      # (6.2 of 64) and then decays monotonically to ~2.4 by 500k and stays there, so the
+      # learned basis is best early and is eroded by the psi TD loss afterwards. Freezing
+      # near the peak is the Barreto et al. (2017) / SafeDSR recipe: learn phi, pin it, fit
+      # psi on the fixed basis. Note phi = normalize(phi_head(trunk(.))), so this freezes the
+      # TRUNK as well -- psi_heads are a single Linear over trunk output, so after the freeze
+      # psi is a linear map of fixed features. That is the classical SR setting, and it does
+      # cost psi the nonlinearity it had before.
+      phi_freeze_steps: 0
       # hidden layer sizes of the standalone phi network (phi_source: 'separate' /
       # 'contrastive' / 'laplacian' only, and any such entries of phi_ensemble_sources). Sets
       # its hidden widths verbatim, independent of sr_dim (which only sets its output width) and of
