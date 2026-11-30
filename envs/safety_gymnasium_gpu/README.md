@@ -14,11 +14,22 @@ conda activate safety_gpu
 pip install torch --index-url https://download.pytorch.org/whl/cu128
 pip install mujoco==3.6.0 mujoco-warp==3.6.0 warp-lang==1.14.0 gymnasium==0.28.1 \
     xmltodict pyyaml imageio pettingzoo==1.23.1 pygame
-pip install --no-deps gymnasium-robotics==1.2.2 -e <path to safety-gymnasium>   # e.g. calibration_rl/omnisafe/envs/safety-gymnasium
+pip install --no-deps gymnasium-robotics==1.2.2
+git clone -b hazard-count-task git@github.com:montrealrobotics/safety-gymnasium.git
+pip install --no-deps -e safety-gymnasium
 pip install --no-deps -e envs/safety_gymnasium_gpu
 ```
 
 `warp-lang` must stay at 1.14.0: mujoco_warp 3.6.0's kernels fail to compile under 1.19.
+
+Not upstream Farama safety-gymnasium: the branch above (`hazard-count-task`, 9a2a1e7) adds
+`GoalHazards1`, which `env_cfgs.hazards_num` needs and which upstream does not have. Note there is
+a second checkout of the same fork at `envs/safety-gymnasium` in this repo, on `main` -- that one
+is NOT what the parity tests run against.
+
+Verified working set, if a looser pin ever drifts: torch 2.11.0+cu128, numpy 2.2.6, mujoco 3.6.0,
+mujoco-warp 3.6.0, warp-lang 1.14.0, gymnasium 0.28.1, gymnasium-robotics 1.2.2, pettingzoo
+1.23.1, safety-gymnasium 1.0.1.dev13+g9a2a1e7, python 3.10.
 
 ## Use
 
