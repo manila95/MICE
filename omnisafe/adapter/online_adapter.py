@@ -20,7 +20,7 @@ from typing import Any
 
 import torch
 
-from omnisafe.envs.core import CMDP, make, support_envs
+from omnisafe.envs.core import CMDP, env_kwargs, make, support_envs
 from omnisafe.envs.wrapper import (
     ActionScale,
     AutoReset,
@@ -63,14 +63,7 @@ class OnlineAdapter:
         self._device: torch.device = get_device(cfgs.train_cfgs.device)
         self._env_id: str = env_id
 
-        env_cfgs = {}
-
-        if hasattr(self._cfgs, 'env_cfgs') and self._cfgs.env_cfgs is not None:
-            # A `~` in the YAML means "not set". recursive_check_config only accepts keys that
-            # already exist in the defaults, so an env-specific kwarg (sim_device, hazards_num, ...)
-            # has to be declared there as `~` even for the envs that take no such argument --
-            # forwarding it as key=None would then be a TypeError in their constructor.
-            env_cfgs = {k: v for k, v in self._cfgs.env_cfgs.todict().items() if v is not None}
+        env_cfgs = env_kwargs(self._cfgs)
 
         self._env: CMDP = make(env_id, num_envs=num_envs, device=self._device, **env_cfgs)
         self._wrapper(

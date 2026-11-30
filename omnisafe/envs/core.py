@@ -403,6 +403,29 @@ support_envs = ENV_REGISTRY.support_envs
 env_unregister = ENV_REGISTRY.unregister
 
 
+def env_kwargs(cfgs: Any) -> dict[str, Any]:
+    """The ``env_cfgs`` of a config as keyword arguments for :func:`make`.
+
+    A `~` in the YAML means "not set". recursive_check_config only accepts custom_cfgs keys that
+    already exist in the defaults, so an env-specific kwarg (sim_device, hazards_num, ...) has to
+    be declared there even for the envs that take no such argument -- forwarding it as key=None
+    would be a TypeError in their constructor. Every caller that builds an env from a config must
+    go through here: there are three (the training env, its evaluation env, and the MC value
+    study's own env), and a filter applied to only some of them fails on whichever path is tested
+    last.
+
+    Args:
+        cfgs (Any): The run config.
+
+    Returns:
+        The env_cfgs with the unset (None) keys dropped; empty if there are none.
+    """
+    env_cfgs = getattr(cfgs, 'env_cfgs', None)
+    if env_cfgs is None:
+        return {}
+    return {k: v for k, v in env_cfgs.todict().items() if v is not None}
+
+
 def make(env_id: str, class_name: str | None = None, **kwargs: Any) -> CMDP:
     """Create an environment.
 

@@ -30,6 +30,7 @@ from omnisafe.algorithms import registry
 from omnisafe.algorithms.base_algo import BaseAlgo
 from omnisafe.common.buffer import VectorOffPolicyBuffer
 from omnisafe.common.logger import Logger
+from omnisafe.envs.core import env_kwargs
 from omnisafe.envs.core import make as make_env
 from omnisafe.envs.wrapper import ActionScale, AutoReset, ObsNormalize, TimeLimit, Unsqueeze
 from omnisafe.utils.critic_ensemble import aggregate as aggregate_critic_ensemble
@@ -570,9 +571,7 @@ class DDPG(BaseAlgo):
         """
         if self._mc_eval_env is not None:
             return self._mc_eval_env
-        env_cfgs = {}
-        if getattr(self._cfgs, 'env_cfgs', None) is not None:
-            env_cfgs = self._cfgs.env_cfgs.todict()
+        env_cfgs = env_kwargs(self._cfgs)
         n = int(getattr(self._cfgs.algo_cfgs, 'mc_value_study_vector_envs', 1))
         env = make_env(self._env_id, num_envs=n, device=self._device, **env_cfgs)
         if env.need_time_limit_wrapper:
