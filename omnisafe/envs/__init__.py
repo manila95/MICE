@@ -21,5 +21,8 @@ from omnisafe.envs.custom_env import CustomEnv
 from omnisafe.envs.meta_drive_env import SafetyMetaDriveEnv
 from omnisafe.envs.mujoco_env import MujocoEnv
 from omnisafe.envs.safety_gymnasium_env import SafetyGymnasiumEnv
+# Registered after SafetyGymnasiumEnv on purpose: it claims the same ids, and the registry routes an
+# id to the first class that lists it, so it is used only when asked for by class_name.
+from omnisafe.envs.safety_gymnasium_gpu_env import SafetyGymnasiumGPUEnv  # noqa: E402
 from omnisafe.envs.safety_gymnasium_modelbased import SafetyGymnasiumModelBased
 from omnisafe.envs.safety_isaac_gym_env import SafetyIsaacGymEnv

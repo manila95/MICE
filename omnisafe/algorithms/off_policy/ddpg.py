@@ -34,7 +34,11 @@ from omnisafe.envs.core import make as make_env
 from omnisafe.envs.wrapper import ActionScale, AutoReset, ObsNormalize, TimeLimit, Unsqueeze
 from omnisafe.utils.critic_ensemble import aggregate as aggregate_critic_ensemble
 from omnisafe.utils.eval_data_dump import log_eval_data_to_wandb, save_eval_data
-from omnisafe.utils.value_eval import estimate_true_q_value_same_state_mc
+from omnisafe.utils.value_eval import (
+    _find_obs_normalizer,
+    estimate_true_q_value_same_state_mc,
+    make_q_predict,
+)
 from omnisafe.models.actor_critic.constraint_actor_q_critic import ConstraintActorQCritic
 
 
@@ -407,11 +411,18 @@ class DDPG(BaseAlgo):
                 )
 
             eval_start = time.time()
-            self._env.eval_policy(
-                episode=self._cfgs.train_cfgs.eval_episodes,
-                agent=self._actor_critic,
-                logger=self._logger,
-            )
+            # Guarded, not called with episode=0: OffPolicyAdapter.eval_policy asserts that an
+            # evaluation env exists before it looks at `episode`, and that env is only built when
+            # the env class sets need_evaluation. SafetyGymnasiumEnv does, so on CPU the assert
+            # passed and the loop simply ran zero times; SafetyGymnasiumGPUEnv does not (it is
+            # batched and handles its own resets), so the unconditional call tripped the assert
+            # even though eval_episodes is 0 and there was nothing to evaluate.
+            if self._cfgs.train_cfgs.eval_episodes > 0:
+                self._env.eval_policy(
+                    episode=self._cfgs.train_cfgs.eval_episodes,
+                    agent=self._actor_critic,
+                    logger=self._logger,
+                )
             self._eval_value_function(epoch)
             eval_time = time.time() - eval_start
             print(f'Epoch {epoch} done — rollout: {rollout_time:.1f}s  update: {update_time:.1f}s  eval: {eval_time:.1f}s')
@@ -578,6 +589,94 @@ class DDPG(BaseAlgo):
         self._mc_eval_env = env
         return env
 
+    @property
+    def _use_gpu_eval(self) -> bool:
+        """Whether the value study runs on the batched GPU Safety-Gymnasium.
+
+        True when training is already on it (``env_cfgs.class_name = SafetyGymnasiumGPUEnv``), or
+        when asked for explicitly with ``algo_cfgs.gpu_value_eval`` (CPU training, GPU study --
+        the process still has to run in the ``safety_gpu`` python environment either way).
+
+        Mirrors :attr:`PolicyGradient._use_gpu_eval`; the off-policy study is only the s0 one, so
+        there is no intermediate-state or advantage branch to carry over.
+        """
+        env_cfgs = getattr(self._cfgs, 'env_cfgs', None)
+        cls = env_cfgs.get('class_name') if env_cfgs is not None and hasattr(env_cfgs, 'get') else None
+        return cls == 'SafetyGymnasiumGPUEnv' or bool(
+            getattr(self._cfgs.algo_cfgs, 'gpu_value_eval', False),
+        )
+
+    def _run_gpu_mc_value_study(self, epoch: int, gamma_r: float, gamma_c: float, repeats: int):
+        """The s0 study on the GPU env, returning the same ``(stats, raw)`` the CPU path does.
+
+        Every (probe, repeat) pair is one GPU world, so the whole study is
+        ``len(probe_seeds) * repeats`` worlds stepped in lockstep -- 170 at the shipped defaults,
+        against the CPU path's ``mc_value_study_vector_envs`` episodes at a time.
+        ``mc_value_study_vector_envs`` is deliberately not read here.
+
+        ``GPUValueStudies.s0_study`` runs ``_assemble`` with the same ``'MCStudy/'`` prefix as the
+        CPU study, so the keys, the dump and every downstream analysis are unchanged.
+
+        Args:
+            epoch (int): Current epoch, for the timing log line only.
+            gamma_r (float): Reward discount.
+            gamma_c (float): Cost discount.
+            repeats (int): Monte-Carlo repeats per probe layout.
+
+        Returns:
+            ``(stats, raw)``, exactly as :func:`estimate_true_q_value_same_state_mc` returns them.
+        """
+        from omnisafe.utils.gpu_value_eval import GPUValueStudies, gpu_env_kwargs  # noqa: PLC0415
+
+        algo = self._cfgs.algo_cfgs
+        if getattr(self, '_gpu_studies', None) is None:
+            env_cfgs = (
+                self._cfgs.env_cfgs.todict()
+                if getattr(self._cfgs, 'env_cfgs', None) is not None
+                else {}
+            )
+            sim_device = env_cfgs.get('sim_device') or (
+                str(self._device) if self._device.type == 'cuda' else 'cuda:0'
+            )
+            self._gpu_studies = GPUValueStudies(
+                self._env_id,
+                gpu_env_kwargs(env_cfgs),
+                max_worlds=int(getattr(algo, 'gpu_value_eval_max_worlds', 8192)),
+                sim_device=sim_device,
+                rng_replay=bool(getattr(algo, 'gpu_value_eval_rng_replay', True)),
+            )
+        studies = self._gpu_studies
+        studies.timing = {}
+        # The study must see observations normalized exactly as the policy was trained under, so
+        # it borrows the TRAINING env's normalizer rather than keeping statistics of its own.
+        normalizer = (
+            _find_obs_normalizer(self._env._env)  # noqa: SLF001
+            if algo.obs_normalize
+            else None
+        )
+        stats, raw = studies.s0_study(
+            self._actor_critic,
+            normalizer,
+            self._cfgs,
+            self._mc_probe_seeds,
+            repeats,
+            gamma_r,
+            gamma_c,
+            getattr(algo, 'mc_eval_bootstrap_threshold', None),
+            getattr(algo, 'mc_eval_tail', None),
+            # The Q-critic path, identical to what the CPU study scores: the same closure, and
+            # predictions averaged over a probe's repeats so Q(s0,a0) is compared against a
+            # return from the SAME action distribution rather than one sampled action's value.
+            predict=make_q_predict(self._actor_critic),
+            average_pred_over_repeats=True,
+        )
+        if studies.timing:
+            self._logger.log(
+                'GPU value study: '
+                + ', '.join(f'{k} {v:.1f}s' for k, v in studies.timing.items()),
+            )
+        return stats, raw
+
     def _run_mc_value_study(self, epoch: int) -> None:
         """Score the Q critics against a repeated same-layout Monte-Carlo reference.
 
@@ -597,19 +696,24 @@ class DDPG(BaseAlgo):
             off = int(getattr(self._cfgs.algo_cfgs, 'mc_value_study_seed_offset', 100_000))
             self._mc_probe_seeds = list(range(off, off + n))
         gamma = self._cfgs.algo_cfgs.gamma
-        stats, raw = estimate_true_q_value_same_state_mc(
-            agent=self._actor_critic,
-            env=self._ensure_mc_eval_env(),
-            cfgs=self._cfgs,
-            discount_r=gamma,
-            discount_c=getattr(self._cfgs.algo_cfgs, 'cost_gamma', gamma),
-            probe_seeds=self._mc_probe_seeds,
-            mc_repeats=int(getattr(self._cfgs.algo_cfgs, 'mc_value_study_repeats', 10)),
-            epoch=epoch,
-            sync_normalizer_from=self._env._env,  # noqa: SLF001
-            max_episode_steps=self._mc_max_episode_steps,
-            return_raw=True,
-        )
+        gamma_c = getattr(self._cfgs.algo_cfgs, 'cost_gamma', gamma)
+        repeats = int(getattr(self._cfgs.algo_cfgs, 'mc_value_study_repeats', 10))
+        if self._use_gpu_eval:
+            stats, raw = self._run_gpu_mc_value_study(epoch, gamma, gamma_c, repeats)
+        else:
+            stats, raw = estimate_true_q_value_same_state_mc(
+                agent=self._actor_critic,
+                env=self._ensure_mc_eval_env(),
+                cfgs=self._cfgs,
+                discount_r=gamma,
+                discount_c=gamma_c,
+                probe_seeds=self._mc_probe_seeds,
+                mc_repeats=repeats,
+                epoch=epoch,
+                sync_normalizer_from=self._env._env,  # noqa: SLF001
+                max_episode_steps=self._mc_max_episode_steps,
+                return_raw=True,
+            )
         for key in self._mc_study_keys():
             value = stats.get(key)
             if isinstance(value, (int, float)):

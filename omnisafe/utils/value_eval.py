@@ -335,6 +335,33 @@ def _rollout_and_report(  # pylint: disable=too-many-locals,too-many-statements
     )
 
 
+def make_q_predict(agent):
+    """The ``predict(obs) -> (action, Q_r, Q_c)`` closure that scores a **Q** critic.
+
+    Shared so the CPU study (:func:`estimate_true_q_value_same_state_mc`) and the GPU one
+    (:meth:`omnisafe.utils.gpu_value_eval.GPUValueStudies.s0_study`) cannot drift apart: the two
+    are meant to produce comparable numbers, which they only do if the prediction being scored is
+    computed the same way -- same twin-critic reduction, same cost-ensemble reduction, same
+    stochastic action draw.
+
+    Args:
+        agent: Actor-critic exposing ``actor.predict``, ``reward_critic`` and ``cost_critic``.
+
+    Returns:
+        A callable taking a batch of observations and returning ``(action, Q_r, Q_c)``.
+    """
+    def _predict(obs):
+        with torch.no_grad():
+            act = agent.actor.predict(obs, deterministic=False)
+            q_r = torch.min(torch.stack(agent.reward_critic(obs, act), dim=0), dim=0).values
+            raw_c = agent.cost_critic(obs, act)
+            # Cost ensembles are combined toward the high end; with one member this is it.
+            q_c = torch.stack(raw_c, dim=0).max(dim=0).values if len(raw_c) > 1 else raw_c[0]
+        return act, q_r, q_c
+
+    return _predict
+
+
 def estimate_true_q_value_same_state_mc(agent, env, cfgs, **kwargs):
     r"""Same-layout Monte-Carlo study for a **Q** critic.
 
@@ -358,17 +385,8 @@ def estimate_true_q_value_same_state_mc(agent, env, cfgs, **kwargs):
     Returns:
         Whatever :func:`estimate_true_value_same_state_mc` returns for these arguments.
     """
-    def _predict(obs):
-        with torch.no_grad():
-            act = agent.actor.predict(obs, deterministic=False)
-            q_r = torch.min(torch.stack(agent.reward_critic(obs, act), dim=0), dim=0).values
-            raw_c = agent.cost_critic(obs, act)
-            # Cost ensembles are combined toward the high end; with one member this is it.
-            q_c = torch.stack(raw_c, dim=0).max(dim=0).values if len(raw_c) > 1 else raw_c[0]
-        return act, q_r, q_c
-
     return estimate_true_value_same_state_mc(
-        agent=agent, env=env, cfgs=cfgs, predict=_predict,
+        agent=agent, env=env, cfgs=cfgs, predict=make_q_predict(agent),
         average_pred_over_repeats=True, **kwargs
     )
 

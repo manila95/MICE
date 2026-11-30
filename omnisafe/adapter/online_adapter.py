@@ -66,7 +66,11 @@ class OnlineAdapter:
         env_cfgs = {}
 
         if hasattr(self._cfgs, 'env_cfgs') and self._cfgs.env_cfgs is not None:
-            env_cfgs = self._cfgs.env_cfgs.todict()
+            # A `~` in the YAML means "not set". recursive_check_config only accepts keys that
+            # already exist in the defaults, so an env-specific kwarg (sim_device, hazards_num, ...)
+            # has to be declared there as `~` even for the envs that take no such argument --
+            # forwarding it as key=None would then be a TypeError in their constructor.
+            env_cfgs = {k: v for k, v in self._cfgs.env_cfgs.todict().items() if v is not None}
 
         self._env: CMDP = make(env_id, num_envs=num_envs, device=self._device, **env_cfgs)
         self._wrapper(

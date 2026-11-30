@@ -102,6 +102,22 @@ defaults:
     mc_value_study_seed_offset: 100000
     # Probe environments run concurrently; each still gets its own clean reset(seed=X).
     mc_value_study_vector_envs: 5
+    # Run the value study on the batched GPU env instead of the CPU one. Implied when training
+    # already uses it (env_cfgs.class_name = SafetyGymnasiumGPUEnv); set it True to get GPU
+    # studies from a CPU-trained run, which still requires the `safety_gpu` python environment.
+    # Every (probe, repeat) pair becomes one GPU world, so the whole study is
+    # mc_value_study_probes * mc_value_study_repeats worlds -- 170 at the defaults -- stepped in
+    # lockstep, instead of mc_value_study_vector_envs episodes at a time. mc_value_study_vector_envs
+    # is NOT read on this path.
+    gpu_value_eval: False
+    # Cap on worlds per rollout wave (GPU memory bound). A study larger than this runs in waves.
+    gpu_value_eval_max_worlds: 8192
+    # True replays the CPU task RNG stream, so future goal positions match what a CPU same-seed
+    # probe would see and the estimand is identical to the CPU study's V(s, future goals).
+    # False draws goals independently per rollout, estimating V(s) marginalized over them -- the
+    # quantity an observation-based critic can actually represent, but NOT comparable to the CPU
+    # numbers already collected. Keep True unless you mean to change the estimand.
+    gpu_value_eval_rng_replay: True
     test_estimate: True
     # Complete episodes rolled out per evaluation, which is also how many s0 probes the
     # correlations are computed over. At 5 a single extreme probe dominates Pearson: one
@@ -521,6 +537,21 @@ defaults:
     lambda_optimizer: "Adam"
     # The upper bound of the lagrange multiplier; null leaves it unbounded
     lagrangian_upper_bound: null
+  # environment specific configurations
+  #
+  # This block has to EXIST for a run to set anything under it: recursive_check_config rejects a
+  # custom_cfgs key with no counterpart in the defaults, so without it `env_cfgs.class_name`
+  # fails with `KeyError: Invalid key: env_cfgs` before the env is ever built.
+  env_cfgs:
+    # Env class to build. null uses SafetyGymnasiumEnv (CPU, the default for every run that does
+    # not ask otherwise). 'SafetyGymnasiumGPUEnv' runs the batched mujoco_warp env instead, which
+    # requires the `safety_gpu` python environment -- see envs/safety_gymnasium_gpu/README.md.
+    class_name: ~
+    # CUDA device for the GPU simulation; null follows train_cfgs.device, falling back to cuda:0.
+    sim_device: ~
+    lidar_num_bins: ~
+    # Number of hazards, for the *GoalHazards* envs only. null keeps the task's own default.
+    hazards_num: ~
 
 SafetyCarCircle1-v0:
   # algorithm configurations
