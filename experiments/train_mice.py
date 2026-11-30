@@ -33,6 +33,45 @@ def _env_block(algo, env_id):
     return {}
 
 
+def _gpu_env_unsupported(algo, env_id):
+    """Why this checkout cannot run the GPU simulator, or [] if it can.
+
+    Two checks, because either passes alone on a checkout that cannot run it: the env class is
+    registered on branches whose yaml has no env_cfgs.class_name, where the flag is rejected by
+    recursive_check_config before any env is built. Without both, --gpu-env true would train on
+    the CPU simulator and look like it worked.
+    """
+    import glob as _glob  # noqa: PLC0415
+    import os as _os  # noqa: PLC0415
+
+    import yaml as _yaml  # noqa: PLC0415
+
+    from omnisafe.envs.core import ENV_REGISTRY  # noqa: PLC0415
+
+    problems = []
+    if 'SafetyGymnasiumGPUEnv' not in getattr(ENV_REGISTRY, '_class', {}):
+        problems.append('SafetyGymnasiumGPUEnv is not registered in omnisafe.envs')
+    # Resolved from the IMPORTED omnisafe, not from this script's directory: PYTHONPATH can
+    # point at a different checkout than the one this file sits in (the container mounts one
+    # tree, but a developer can run the script from another), and the yaml that matters is the
+    # one the Agent will load.
+    import omnisafe as _omnisafe  # noqa: PLC0415
+
+    here = _os.path.dirname(_os.path.abspath(_omnisafe.__file__))
+    for path in _glob.glob(_os.path.join(here, 'configs', '*', f'{algo}.yaml')):
+        with open(path, encoding='utf-8') as handle:
+            yaml_cfgs = _yaml.safe_load(handle) or {}
+        merged = dict((yaml_cfgs.get('defaults') or {}).get('env_cfgs') or {})
+        merged.update((yaml_cfgs.get(env_id) or {}).get('env_cfgs') or {})
+        if 'class_name' not in merged:
+            problems.append(f'{algo}.yaml declares no env_cfgs.class_name, so the flag would be '
+                            'rejected by recursive_check_config')
+        break
+    else:
+        problems.append(f'no config yaml found for algo {algo!r}')
+    return problems
+
+
 def _check_env_block_applied(cfgs, block, typed):
     """Report any key the per-environment block asked for that did not survive resolution."""
     mismatches = []
@@ -179,6 +218,31 @@ if __name__ == '__main__':
             '(e.g. --env-id SafetyPointGoalHazards1-v0 --hazards-num 4). Must be >= 1. '
             'Unlike --lidar-bins this travels in the env config, so it reaches async vector '
             'workers and does not force synchronous envs.'
+        ),
+    )
+    parser.add_argument(
+        '--gpu-env',
+        type=lambda x: x.lower() in ('true', '1', 'yes'),
+        default=False,
+        metavar='BOOL',
+        help=(
+            'run the environment on the batched GPU Safety-Gymnasium (mujoco_warp) instead of '
+            'the CPU one, keeping the same --env-id: '
+            '--env-id SafetyPointGoal1-v0 --gpu-env true. Requires the safety_gpu python '
+            'environment (MuJoCo 3.6) -- see envs/safety_gymnasium_gpu/README.md -- or '
+            'docker/mice_gpu.sif. Implies the GPU Monte-Carlo value study too. Roughly 2.2x '
+            'faster end to end on SafetyPointGoal1-v0 at 3M steps, 13x on the value study.'
+        ),
+    )
+    parser.add_argument(
+        '--sim-device',
+        type=str,
+        default=None,
+        metavar='DEV',
+        help=(
+            'CUDA device for the GPU simulation when --gpu-env true. Default follows '
+            '--device, falling back to cuda:0. Set it to put the simulator on a different '
+            'GPU from the networks.'
         ),
     )
     parser.add_argument(
@@ -358,6 +422,8 @@ if __name__ == '__main__':
     del opt["early_eval_freq"]
     del opt["lidar_bins"]
     del opt["hazards_num"]
+    gpu_env = opt.pop("gpu_env")
+    sim_device = opt.pop("sim_device")
     use_env_cfgs = opt.pop("use_env_cfgs")
     # vars(args) is handed over as train_terminal_cfgs, which is applied *after* the yaml --
     # so leaving an argparse default in here silently overrides the per-environment block
@@ -444,6 +510,20 @@ if __name__ == '__main__':
         update_dict(custom_cfgs, custom_cfgs_to_dict('env_cfgs:lidar_num_bins', str(lidar_bins)))
     if hazards_num is not None:
         update_dict(custom_cfgs, custom_cfgs_to_dict('env_cfgs:hazards_num', str(hazards_num)))
+    if gpu_env:
+        blockers = _gpu_env_unsupported(args.algo, env_id_name)
+        if blockers:
+            raise SystemExit(
+                '--gpu-env true, but this checkout cannot run the GPU simulator:\n'
+                + '\n'.join(f'  - {b}' for b in blockers)
+                + '\nCheck out the saclag_base branch, which has both.',
+            )
+        update_dict(custom_cfgs,
+                    custom_cfgs_to_dict('env_cfgs:class_name', 'SafetyGymnasiumGPUEnv'))
+        if sim_device is not None:
+            update_dict(custom_cfgs, custom_cfgs_to_dict('env_cfgs:sim_device', sim_device))
+    elif sim_device is not None:
+        raise SystemExit('--sim-device only applies with --gpu-env true.')
 
     agent = omnisafe.Agent(
         args.algo,
