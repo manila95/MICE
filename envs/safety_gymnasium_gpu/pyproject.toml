@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "safety-gymnasium-gpu"
+version = "0.1.0"
+description = "GPU-parallel Safety Gymnasium: mujoco_warp physics with batched torch task logic"
+requires-python = ">=3.10"
+dependencies = [
+    "torch",
+    "numpy",
+    "mujoco==3.6.0",
+    "mujoco-warp==3.6.0",
+    # mujoco-warp 3.6.0 kernels fail to compile under warp-lang 1.19 (codegen change).
+    "warp-lang==1.14.0",
+    "safety-gymnasium",
+    "gymnasium==0.28.1",
+]
+
+[tool.setuptools.packages.find]
+include = ["safety_gymnasium_gpu*"]
