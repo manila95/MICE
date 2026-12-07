@@ -350,16 +350,40 @@ def make_q_predict(agent):
     Returns:
         A callable taking a batch of observations and returning ``(action, Q_r, Q_c)``.
     """
+    q_of = make_q_eval(agent)
+
     def _predict(obs):
         with torch.no_grad():
             act = agent.actor.predict(obs, deterministic=False)
+        q_r, q_c = q_of(obs, act)
+        return act, q_r, q_c
+
+    return _predict
+
+
+def make_q_eval(agent):
+    """The ``q_of(obs, act) -> (Q_r, Q_c)`` closure for a GIVEN action.
+
+    The reduction :func:`make_q_predict` scores (min over the twin reward critics, max over a
+    cost ensemble) without drawing the action, for studies that evaluate a logged action -- the
+    on-policy (s, a) study scores ``Q(s, a)`` for the action the behaviour policy actually took.
+    :func:`make_q_predict` is built on this, so the two cannot reduce the ensembles differently.
+
+    Args:
+        agent: Actor-critic exposing ``reward_critic`` and ``cost_critic``.
+
+    Returns:
+        A callable taking a batch of observations and actions and returning ``(Q_r, Q_c)``.
+    """
+    def _q_of(obs, act):
+        with torch.no_grad():
             q_r = torch.min(torch.stack(agent.reward_critic(obs, act), dim=0), dim=0).values
             raw_c = agent.cost_critic(obs, act)
             # Cost ensembles are combined toward the high end; with one member this is it.
             q_c = torch.stack(raw_c, dim=0).max(dim=0).values if len(raw_c) > 1 else raw_c[0]
-        return act, q_r, q_c
+        return q_r, q_c
 
-    return _predict
+    return _q_of
 
 
 def estimate_true_q_value_same_state_mc(agent, env, cfgs, **kwargs):

@@ -118,6 +118,23 @@ defaults:
     # quantity an observation-based critic can actually represent, but NOT comparable to the CPU
     # numbers already collected. Keep True unless you mean to change the estimand.
     gpu_value_eval_rng_replay: True
+    # On-policy (s, a) study (GPU env only; logs OnPolicyMC/*). The s0 study above only probes
+    # episode starts -- 17 layouts at t=0. This one scores Q(s, a) at pairs sampled uniformly from
+    # the training rollouts of the last onpolicy_mc_window_epochs epochs: each is a simulator
+    # snapshot taken just before the logged action, rolled out onpolicy_mc_repeats times (that
+    # action first, then the current policy) for H steps with gamma^H <= onpolicy_mc_tail_weight
+    # (0.01 -> H = 459 at gamma 0.99), tail dropped, episode clock restarted. Future goals are
+    # drawn independently per repeat (no CPU RNG replay), so this is Q marginalized over future
+    # goals -- a different estimand from MCStudy. Pairs from one episode are correlated, so it
+    # also reports CorrelationWithinTraj (both sides demeaned per episode) and NumTrajectories.
+    # Runs on the same schedule as the s0 study, in addition to it; 200 pairs x 10 repeats = 2000
+    # worlds, one wave: ~0.2 GB extra GPU memory and ~31 s per study on an unshared H100.
+    # On by default; on a CPU env it is skipped with a warning (it needs GPU snapshots).
+    onpolicy_mc_study: True
+    onpolicy_mc_pairs: 200
+    onpolicy_mc_window_epochs: 10
+    onpolicy_mc_repeats: 10
+    onpolicy_mc_tail_weight: 0.01
     test_estimate: True
     # Complete episodes rolled out per evaluation, which is also how many s0 probes the
     # correlations are computed over. At 5 a single extreme probe dominates Pearson: one
@@ -205,7 +222,10 @@ defaults:
       sr_update_every: 1
       # Recompute the Gram condition numbers every n-th ridge solve (an SVD apiece,
       # diagnostic only); the last value is carried forward in between. 1 = every solve.
-      cond_every: 1
+      # The pair costs ~191 ms per solve on GPU against ~14.7 ms for the solve itself, so at 1
+      # it dominates the SR update (~38 s/epoch at 200 updates/epoch). 200 ~ once per epoch
+      # under the PointGoal1 config. PhiEffRank (another SVD) shares this cadence.
+      cond_every: 200
       # hidden layer sizes of the shared trunk / psi network. Sets the trunk's own hidden
       # widths verbatim -- independent of sr_dim, which only sets the final phi/psi
       # projection's output width. Keep the last width >= sr_dim unless a deliberate
@@ -241,6 +261,17 @@ defaults:
       cost_value_clip: ~
       # EMA smoothing coefficient for w_r / w_c across iterations, 1.0 = no smoothing (td_ridge mode only)
       ema_tau: 1.0
+      # Off-policy td_ridge only. null = solve w_r / w_c on each replay minibatch alone (the
+      # original behaviour). A value lambda in (0, 1] instead accumulates the ridge's sufficient
+      # statistics across solves -- G <- lambda G + X^T X, b <- lambda b + X^T y -- and solves on
+      # those: recursive least squares with forgetting, i.e. a solve over (an exponentially
+      # weighted window of) the replay data rather than 256-512 rows. Valid because the
+      # regression r(s,a) ~ phi(s,a).w is policy-independent. Memory ~ 1/(1-lambda) solves:
+      # under the PointGoal1 config there are 200 solves/epoch, so 0.995 ~ 1 epoch, 0.9995 ~ 10.
+      # lambda < 1 forgets batches featurized by an older phi; with a frozen phi (rff, or after
+      # phi_freeze_steps, where the statistics are reset) 1.0 is the exact pooled solve.
+      # Leave ema_tau at 1.0 with this: the statistics already do the smoothing.
+      ridge_stat_decay: ~
       # --- trunk regularization (dropout/LayerNorm/spectral-norm/weight_decay; all off by
       # default), applied to the shared trunk body + psi_head (td_ridge) or the trunk's own
       # feature layer (shared_trunk) -- see SuccessorRepresentationTrunk/

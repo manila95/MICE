@@ -194,6 +194,17 @@ defaults:
       ridge_kappa_cost: ~
       # EMA smoothing coefficient for w_r / w_c across iterations, 1.0 = no smoothing (td_ridge mode only)
       ema_tau: 1.0
+      # Off-policy td_ridge only. null = solve w_r / w_c on each replay minibatch alone (the
+      # original behaviour). A value lambda in (0, 1] instead accumulates the ridge's sufficient
+      # statistics across solves -- G <- lambda G + X^T X, b <- lambda b + X^T y -- and solves on
+      # those: recursive least squares with forgetting, i.e. a solve over (an exponentially
+      # weighted window of) the replay data rather than 256-512 rows. Valid because the
+      # regression r(s,a) ~ phi(s,a).w is policy-independent. Memory ~ 1/(1-lambda) solves:
+      # under the PointGoal1 config there are 200 solves/epoch, so 0.995 ~ 1 epoch, 0.9995 ~ 10.
+      # lambda < 1 forgets batches featurized by an older phi; with a frozen phi (rff, or after
+      # phi_freeze_steps, where the statistics are reset) 1.0 is the exact pooled solve.
+      # Leave ema_tau at 1.0 with this: the statistics already do the smoothing.
+      ridge_stat_decay: ~
       # how the reward/cost read-out weights w_r / w_c are learned (td_ridge mode only):
       #   'ridge': closed-form ridge regression of the immediate reward/cost onto phi each batch
       #            (uses ridge_kappa / ema_tau above; w_r / w_c are buffers).

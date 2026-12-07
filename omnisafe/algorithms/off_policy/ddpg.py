@@ -103,6 +103,31 @@ class DDPG(BaseAlgo):
         self._samples_per_epoch: int = self._steps_per_epoch // self._update_cycle
         self._update_count: int = 0
 
+        # On-policy (s, a) value study: a rolling window of pairs captured from the training
+        # rollouts (see _run_onpolicy_value_study). Needs the GPU env -- only it can snapshot a
+        # world mid-episode and restore it exactly. On by default in SACLag.yaml; on a CPU env it
+        # is switched off with a warning instead of failing, so the default does not break CPU runs.
+        self._onpolicy_study: bool = bool(getattr(self._cfgs.algo_cfgs, 'onpolicy_mc_study', False))
+        if self._onpolicy_study:
+            env_cfgs = getattr(self._cfgs, 'env_cfgs', None)
+            cls = env_cfgs.get('class_name') if env_cfgs is not None and hasattr(env_cfgs, 'get') else None
+            if cls != 'SafetyGymnasiumGPUEnv':
+                import warnings  # noqa: PLC0415
+
+                warnings.warn(
+                    'algo_cfgs.onpolicy_mc_study is on but the env is not the batched GPU env '
+                    '(--gpu-env true): its pairs are simulator snapshots of the training env, which '
+                    'a CPU env cannot restore mid-episode. Skipping the on-policy study.',
+                    stacklevel=2,
+                )
+                self._onpolicy_study = False
+        if self._onpolicy_study:
+            from collections import deque  # noqa: PLC0415
+
+            window = int(getattr(self._cfgs.algo_cfgs, 'onpolicy_mc_window_epochs', 10))
+            self._onpolicy_reservoir: deque = deque(maxlen=max(1, window))
+            self._onpolicy_gen = torch.Generator().manual_seed(self._seed + 7919)
+
     def _init_model(self) -> None:
         """Initialize the model.
 
@@ -287,6 +312,9 @@ class DDPG(BaseAlgo):
         if getattr(self._cfgs.algo_cfgs, 'test_estimate', False):
             # Registered here, not when the first evaluation produces them: the progress.csv
             # header is written at the first dump_tabular, so a column added later is lost.
+            if self._onpolicy_study:
+                for key in self._onpolicy_study_keys():
+                    self._logger.register_key(key)
             if getattr(self._cfgs.algo_cfgs, 'mc_value_study', True):
                 for key in self._mc_study_keys():
                     self._logger.register_key(key)
@@ -370,6 +398,15 @@ class DDPG(BaseAlgo):
             rollout_time = 0.0
             update_time = 0.0
             epoch_time = time.time()
+            if self._onpolicy_study:
+                algo = self._cfgs.algo_cfgs
+                pairs = int(getattr(algo, 'onpolicy_mc_pairs', 200))
+                window = self._onpolicy_reservoir.maxlen
+                self._env.plan_onpolicy_captures(
+                    -(-pairs // window),  # ceil: the full window then holds >= pairs
+                    self._samples_per_epoch * self._update_cycle,
+                    self._onpolicy_gen,
+                )
 
             pbar = tqdm(
                 range(epoch * self._samples_per_epoch, (epoch + 1) * self._samples_per_epoch),
@@ -410,6 +447,11 @@ class DDPG(BaseAlgo):
                     update=f'{update_time:.1f}s',
                     phase='warmup' if step <= self._cfgs.algo_cfgs.start_learning_steps else 'train',
                 )
+
+            if self._onpolicy_study:
+                captured = self._env.pop_onpolicy_captures()
+                if captured:  # warm-up epochs (random actions) capture nothing
+                    self._onpolicy_reservoir.append(captured)
 
             eval_start = time.time()
             # Guarded, not called with episode=0: OffPolicyAdapter.eval_policy asserts that an
@@ -625,6 +667,19 @@ class DDPG(BaseAlgo):
         Returns:
             ``(stats, raw)``, exactly as :func:`estimate_true_q_value_same_state_mc` returns them.
         """
+        studies = self._get_gpu_studies()
+        studies.timing = {}
+        # The study must see observations normalized exactly as the policy was trained under, so
+        # it borrows the TRAINING env's normalizer rather than keeping statistics of its own.
+        normalizer = (
+            _find_obs_normalizer(self._env._env)  # noqa: SLF001
+            if self._cfgs.algo_cfgs.obs_normalize
+            else None
+        )
+        return self._gpu_s0_study(studies, normalizer, gamma_r, gamma_c, repeats)
+
+    def _get_gpu_studies(self):
+        """The shared :class:`GPUValueStudies`, built on first use (its envs are cached per size)."""
         from omnisafe.utils.gpu_value_eval import GPUValueStudies, gpu_env_kwargs  # noqa: PLC0415
 
         algo = self._cfgs.algo_cfgs
@@ -644,15 +699,11 @@ class DDPG(BaseAlgo):
                 sim_device=sim_device,
                 rng_replay=bool(getattr(algo, 'gpu_value_eval_rng_replay', True)),
             )
-        studies = self._gpu_studies
-        studies.timing = {}
-        # The study must see observations normalized exactly as the policy was trained under, so
-        # it borrows the TRAINING env's normalizer rather than keeping statistics of its own.
-        normalizer = (
-            _find_obs_normalizer(self._env._env)  # noqa: SLF001
-            if algo.obs_normalize
-            else None
-        )
+        return self._gpu_studies
+
+    def _gpu_s0_study(self, studies, normalizer, gamma_r, gamma_c, repeats):
+        """The s0 study proper, on an already-built :class:`GPUValueStudies`."""
+        algo = self._cfgs.algo_cfgs
         stats, raw = studies.s0_study(
             self._actor_critic,
             normalizer,
@@ -731,6 +782,85 @@ class DDPG(BaseAlgo):
         )
         log_eval_data_to_wandb(path, epoch, name_prefix='mc-eval-data')
 
+    @staticmethod
+    def _onpolicy_study_keys() -> tuple[str, ...]:
+        """Statistics of the on-policy (s, a) study (``OnPolicyMC/*``), in a fixed order."""
+        pairs = (
+            'EstimationError', 'Correlation', 'Spearman', 'CorrelationWithinTraj', 'MeanTrue',
+            'MeanPred', 'MeanVar', 'EstimationError_target_true', 'Correlation_target_true',
+            'Correlation_pred_target', 'MeanTarget',
+        )
+        return tuple(
+            f'OnPolicyMC/{name}_{stream}' for name in pairs for stream in ('r', 'c')
+        ) + tuple(
+            f'OnPolicyMC/{k}' for k in ('NumProbes', 'MCRepeats', 'NumTrajectories', 'Horizon', 'TailWeight')
+        )
+
+    def _run_onpolicy_value_study(self, epoch: int) -> None:
+        """Score Q(s, a) at (s, a) pairs captured from the last few epochs' training rollouts.
+
+        The s0 study probes only episode starts; the actor's gradient is taken on the states
+        the policy actually visits. This study takes ``onpolicy_mc_pairs`` (s, a) pairs sampled
+        uniformly from the training rollouts of the last ``onpolicy_mc_window_epochs`` epochs --
+        snapshotted just before the logged action was applied -- and compares Q(s, a) with the
+        mean of ``onpolicy_mc_repeats`` rollouts that open with that action and then follow the
+        current policy for H steps, ``gamma^H <= onpolicy_mc_tail_weight``, tail dropped. See
+        :meth:`omnisafe.utils.gpu_value_eval.GPUValueStudies.onpolicy_sa_study`.
+
+        Args:
+            epoch (int): Current epoch, for the eval-data dump.
+        """
+        algo = self._cfgs.algo_cfgs
+        pool = [c for batch in self._onpolicy_reservoir for c in batch]
+        pairs = int(getattr(algo, 'onpolicy_mc_pairs', 200))
+        pool = pool[-pairs:]  # the most recent
+        if len(pool) < 3:
+            return
+        studies = self._get_gpu_studies()
+        studies.timing = {}
+        keys = set(pool[0]['state'])
+        for c in pool[1:]:
+            keys &= set(c['state'])
+        states = {k: torch.cat([c['state'][k] for c in pool]) for k in keys}
+        actions = torch.stack([c['act'] for c in pool])
+        gamma = algo.gamma
+        gamma_c = getattr(algo, 'cost_gamma', gamma)
+        normalizer = _find_obs_normalizer(self._env._env) if algo.obs_normalize else None  # noqa: SLF001
+        stats, raw = studies.onpolicy_sa_study(
+            self._actor_critic,
+            normalizer,
+            self._cfgs,
+            states,
+            actions,
+            [c['traj'] for c in pool],
+            int(getattr(algo, 'onpolicy_mc_repeats', 10)),
+            gamma,
+            gamma_c,
+            float(getattr(algo, 'onpolicy_mc_tail_weight', 0.01)),
+            observations=torch.stack([c['obs'] for c in pool]),
+        )
+        # The obs the restored state yields must be the obs the logged action was chosen on;
+        # a mismatch means the snapshot did not capture the whole state.
+        raw['captured_obs'] = [c['obs'] for c in pool]
+        self._logger.log(
+            'GPU on-policy study: '
+            + ', '.join(f'{k} {v:.1f}s' for k, v in studies.timing.items())
+            + f' ({len(pool)} pairs, H={int(stats["OnPolicyMC/Horizon"])})',
+        )
+        for key in self._onpolicy_study_keys():
+            value = stats.get(key)
+            if isinstance(value, (int, float)):
+                self._logger.store({key: float(value)})
+        path = save_eval_data(
+            self._logger.log_dir,
+            epoch,
+            {'onpolicy_study': {'stats': stats, 'raw': raw},
+             'epoch': epoch,
+             'total_env_steps': (epoch + 1) * self._cfgs.algo_cfgs.steps_per_epoch},
+            subdir='onpolicy_eval_data',
+        )
+        log_eval_data_to_wandb(path, epoch, name_prefix='onpolicy-eval-data')
+
     def _eval_value_function(self, epoch: int) -> None:
         """Evaluate the Q-critics against Monte-Carlo returns of the current policy.
 
@@ -761,6 +891,8 @@ class DDPG(BaseAlgo):
         ):
             return
 
+        if self._onpolicy_study:
+            self._run_onpolicy_value_study(epoch)
         if getattr(self._cfgs.algo_cfgs, 'mc_value_study', True):
             # Repeated same-layout rollouts: the reference is a sample mean with a reported
             # variance, not a single draw from the return distribution.
@@ -908,6 +1040,10 @@ class DDPG(BaseAlgo):
         if getattr(trunk, '_phi_from_trunk', False):
             trunk.phi_head.requires_grad_(False)
         self._sr_phi_frozen = True
+        # Statistics accumulated under the still-training phi describe a basis that no longer
+        # exists; from here on phi is fixed, so a fresh accumulation is the exact pooled solve.
+        if hasattr(trunk, 'reset_ridge_stats'):
+            trunk.reset_ridge_stats()
         self._logger.log(
             f'phi frozen at env step {self._env_step} '
             f'(sr_cfgs.phi_freeze_steps={self._sr_phi_freeze_steps}); '
@@ -948,7 +1084,8 @@ class DDPG(BaseAlgo):
             ridge_kappa=sr_cfgs.get('ridge_kappa', 1e-3),
             ema_tau=sr_cfgs.get('ema_tau', 1.0),
             ridge_kappa_cost=sr_cfgs.get('ridge_kappa_cost', None),
-            cond_every=int(sr_cfgs.get('cond_every', 1)),
+            cond_every=int(sr_cfgs.get('cond_every', 200)),
+            ridge_stat_decay=sr_cfgs.get('ridge_stat_decay', None),
         )
         self._actor_critic.sync_sr_readout_weights()
 
@@ -959,7 +1096,7 @@ class DDPG(BaseAlgo):
         # collapses: 1.5 of 64 under the default phi_source 'trunk' on PointGoal1. Shares
         # cond_every's cadence because it costs the same kind of SVD.
         self._phi_rank_tick = getattr(self, '_phi_rank_tick', 0) + 1
-        cond_every = int(sr_cfgs.get('cond_every', 1))
+        cond_every = int(sr_cfgs.get('cond_every', 200))
         if cond_every <= 1 or self._phi_rank_tick % cond_every == 1:
             with torch.no_grad():
                 spectrum = torch.linalg.svdvals(phi.detach().double()).pow(2)

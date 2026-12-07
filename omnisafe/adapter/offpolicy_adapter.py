@@ -76,6 +76,54 @@ class OffPolicyAdapter(OnlineAdapter):
             getattr(getattr(cfgs, 'lagrange_cfgs', None), 'cost_limit', 0.0) or 0.0,
         )
         self._reset_log()
+        # On-policy (s, a) capture for the value study (see plan_onpolicy_captures). Empty plan
+        # = capture nothing, which is the state whenever the study is off.
+        self._capture_plan: dict[int, list[int]] = {}
+        self._capture_step: int = 0
+        self._captures: list[dict] = []
+        self._episode_index = torch.zeros(self._env.num_envs, dtype=torch.long)
+
+    def plan_onpolicy_captures(
+        self,
+        n: int,
+        steps_per_env: int,
+        generator: torch.Generator,
+    ) -> None:
+        """Pick ``n`` (step, world) slots of the coming epoch at which to snapshot the env.
+
+        Drawn uniformly without replacement over the epoch's ``steps_per_env x num_envs``
+        transitions, so the captured pairs follow the behaviour policy's own state distribution.
+        At each slot :meth:`rollout` snapshots the GPU simulator state of that world together
+        with the action about to be applied to it; :meth:`pop_onpolicy_captures` hands them over.
+        Only the batched GPU env can do this: a CPU env cannot be snapshotted and restored
+        exactly mid-episode.
+        """
+        num_envs = self._env.num_envs
+        n = min(int(n), steps_per_env * num_envs)
+        flat = torch.randperm(steps_per_env * num_envs, generator=generator)[:n].tolist()
+        plan: dict[int, list[int]] = {}
+        for f in flat:
+            plan.setdefault(f // num_envs, []).append(f % num_envs)
+        self._capture_plan = {k: sorted(v) for k, v in plan.items()}
+        self._capture_step = 0
+        self._captures = []
+
+    def pop_onpolicy_captures(self) -> list[dict]:
+        """The pairs captured since the last plan, and stop capturing until the next one."""
+        out, self._captures, self._capture_plan = self._captures, [], {}
+        return out
+
+    def _capture(self, worlds: list[int], act: torch.Tensor) -> None:
+        gpu = self._env.gpu_env
+        idx = torch.as_tensor(worlds, dtype=torch.long, device=gpu.device)
+        state = gpu.get_state(idx)
+        for j, w in enumerate(worlds):
+            self._captures.append({
+                'state': {k: v[j:j + 1].detach().cpu() for k, v in state.items()},
+                'act': act[w].detach().cpu().clone(),
+                'obs': self._current_obs[w].detach().cpu().clone(),
+                'traj': f'{w}:{int(self._episode_index[w])}',
+            })
 
     def eval_policy(  # pylint: disable=too-many-locals
         self,
@@ -196,6 +244,13 @@ class OffPolicyAdapter(OnlineAdapter):
                 ).to(self._device)
             else:
                 act = agent.step(self._current_obs, deterministic=False)
+            if self._capture_plan and not use_rand_action:
+                worlds = self._capture_plan.get(self._capture_step)
+                if worlds:
+                    # Before the step: the snapshot is the state _current_obs was observed in,
+                    # and act is what the behaviour policy chose there.
+                    self._capture(worlds, act)
+            self._capture_step += 1
             next_obs, reward, cost, terminated, truncated, info = self.step(act)
 
             self._log_value(reward=reward, cost=cost, info=info)
@@ -206,6 +261,7 @@ class OffPolicyAdapter(OnlineAdapter):
                         real_next_obs[idx] = info['final_observation'][idx]
                     self._log_metrics(logger, idx)
                     self._reset_log(idx)
+                    self._episode_index[idx] += 1
 
             buffer.store(
                 obs=self._current_obs,

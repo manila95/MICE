@@ -155,7 +155,7 @@ def log_eval_data_to_wandb(
         pkl_path: Path returned by :func:`save_eval_data`.
         epoch: Current epoch -- used for both the artifact's name suffix and the wandb step, so
             this lands on the same x-axis position as that epoch's numeric eval metrics.
-        name_prefix: Artifact name becomes ``f'{name_prefix}-epoch-{epoch:05d}'`` -- override to
+        name_prefix: Artifact name becomes ``f'{name_prefix}-{run_id}-epoch-{epoch:05d}'`` -- override to
             distinguish multiple data streams (e.g. ``'scatter-data'`` for the
             ``Logger.pop_scatter_raw_data`` bundle) sharing this same upload path.
         artifact_type: wandb Artifact ``type``, distinct per data stream for the same reason.
@@ -165,8 +165,12 @@ def log_eval_data_to_wandb(
 
     if wandb.run is None:
         return
+    # Artifact names are project-scoped, not run-scoped: without the run id, every run in the
+    # project (all seeds/configs of a sweep) logs into the same `eval-data-epoch-XXXXX`
+    # collection, and each run's epoch-N pickle becomes just another version (:v0, :v1, ...) of
+    # one shared artifact. The run id gives each run its own collection.
     artifact = wandb.Artifact(
-        name=f'{name_prefix}-epoch-{epoch:05d}',
+        name=f'{name_prefix}-{wandb.run.id}-epoch-{epoch:05d}',
         type=artifact_type,
         description=description or f'Raw per-probe arrays + aggregate stats, epoch {epoch}.',
     )

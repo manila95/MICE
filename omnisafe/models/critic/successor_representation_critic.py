@@ -265,6 +265,9 @@ class RidgeSolvedReadoutWeights(nn.Module):
             # diagnostic cache, see _ridge_solve: the condition numbers cost an SVD each
             self._cond_tick: int = 0
             self._cond_cache: tuple[float, float] | None = None
+            # running sufficient statistics (X^T X, X^T y_r, X^T y_c), float64 on the CPU;
+            # used only when _ridge_solve is given ridge_stat_decay, see there
+            self._ridge_stats: list[torch.Tensor] | None = None
 
             self.register_buffer('w_r', torch.zeros(sr_dim))
             self.register_buffer('w_c', torch.zeros(sr_dim))
@@ -317,6 +320,7 @@ class RidgeSolvedReadoutWeights(nn.Module):
         ema_tau: float,
         ridge_kappa_cost: float | None,
         cond_every: int = 1,
+        ridge_stat_decay: float | None = None,
     ) -> dict[str, float]:
         r"""Shared closed-form solve behind :meth:`ridge_update` and :meth:`ridge_update_on_return`.
 
@@ -346,6 +350,18 @@ class RidgeSolvedReadoutWeights(nn.Module):
             ema_tau (float): EMA blending coefficient; ``1.0`` means no smoothing (replace).
             ridge_kappa_cost (float or None): Ridge coefficient for the cost read-out only, on the
                 same mean-diagonal scale. ``None`` reuses ``ridge_kappa``.
+            cond_every (int): Recompute the diagnostic condition numbers every n-th solve.
+            ridge_stat_decay (float or None): ``None`` (default) solves on this batch alone, as
+                before. A value ``lambda`` in ``(0, 1]`` instead keeps running sufficient
+                statistics across calls -- ``G <- lambda G + X^T X`` and ``b <- lambda b + X^T y``
+                -- and solves ``(G + kappa * mean(diag G) * I) w = b``: recursive least squares
+                with forgetting. With a fixed design map and ``lambda = 1`` this is *exactly*
+                the ridge solve on every batch seen so far pooled together, which per-batch
+                solves blended by ``ema_tau`` are not (averaging per-batch solutions is biased
+                whenever their Gram matrices differ). ``lambda < 1`` down-weights batches seen
+                under an older, since-trained ``phi``: the effective memory is about
+                ``1 / (1 - lambda)`` calls. ``kappa`` keeps its meaning relative to the Gram
+                diagonal, so the shrinkage is the same fraction of the data whatever its size.
 
         Returns:
             A dict of diagnostic statistics for logging.
@@ -361,7 +377,18 @@ class RidgeSolvedReadoutWeights(nn.Module):
         x = design.double().cpu()
         target_r = target_r.cpu()
         target_c = target_c.cpu()
+        rhs_r = x.T @ target_r.double()
+        rhs_c = x.T @ target_c.double()
         gram = x.T @ x
+        if ridge_stat_decay is not None:
+            if not 0.0 < ridge_stat_decay <= 1.0:
+                raise ValueError(f'ridge_stat_decay must be in (0, 1], got {ridge_stat_decay}.')
+            if self._ridge_stats is None:
+                self._ridge_stats = [torch.zeros_like(gram), torch.zeros_like(rhs_r),
+                                     torch.zeros_like(rhs_c)]
+            for acc, new in zip(self._ridge_stats, (gram, rhs_r, rhs_c)):
+                acc.mul_(ridge_stat_decay).add_(new)
+            gram, rhs_r, rhs_c = self._ridge_stats
         # Both kappas scale the same Gram diagonal, so they stay comparable across bases whatever
         # the design matrix's magnitude is -- the ratio kappa_c / kappa_r is the quantity tuned.
         scale = torch.diagonal(gram).mean().clamp(min=1e-12)
@@ -371,8 +398,8 @@ class RidgeSolvedReadoutWeights(nn.Module):
         # chance of the two solves drifting apart numerically in the shared-kappa default.
         mat_c = mat_r if ridge_kappa_cost is None else gram + ridge_kappa_cost * scale * eye
 
-        w_r_new = torch.linalg.solve(mat_r, x.T @ target_r.double())
-        w_c_new = torch.linalg.solve(mat_c, x.T @ target_c.double())
+        w_r_new = torch.linalg.solve(mat_r, rhs_r)
+        w_c_new = torch.linalg.solve(mat_c, rhs_c)
         self.w_r.mul_(1.0 - ema_tau).add_(ema_tau * w_r_new.float().to(dev))
         self.w_c.mul_(1.0 - ema_tau).add_(ema_tau * w_c_new.float().to(dev))
 
@@ -398,6 +425,14 @@ class RidgeSolvedReadoutWeights(nn.Module):
         stats['Misc/GramCond'], stats['Misc/GramCondCost'] = self._cond_cache
         return stats
 
+    def reset_ridge_stats(self) -> None:
+        """Drop the running ridge statistics (``ridge_stat_decay``); the next solve starts afresh.
+
+        Call it when the design map changes discontinuously -- e.g. when ``phi`` is frozen, after
+        which statistics gathered under the still-training ``phi`` no longer describe the basis.
+        """
+        self._ridge_stats = None
+
     @torch.no_grad()
     def ridge_update(
         self,
@@ -408,6 +443,7 @@ class RidgeSolvedReadoutWeights(nn.Module):
         ema_tau: float,
         ridge_kappa_cost: float | None = None,
         cond_every: int = 1,
+        ridge_stat_decay: float | None = None,
     ) -> dict[str, float]:
         r"""Refresh ``w_r`` and ``w_c`` by closed-form ridge regression of the one-step
         reward/cost onto ``phi`` -- the original successor-feature factorization
@@ -420,12 +456,16 @@ class RidgeSolvedReadoutWeights(nn.Module):
             ridge_kappa (float): See :meth:`_ridge_solve`.
             ema_tau (float): See :meth:`_ridge_solve`.
             ridge_kappa_cost (float or None): See :meth:`_ridge_solve`. Defaults to ``None``.
+            cond_every (int): See :meth:`_ridge_solve`. Defaults to 1.
+            ridge_stat_decay (float or None): See :meth:`_ridge_solve`. Defaults to ``None``
+                (per-batch solve).
 
         Returns:
             A dict of diagnostic statistics for logging.
         """
         return self._ridge_solve(
-            phi, reward, cost, ridge_kappa, ema_tau, ridge_kappa_cost, cond_every
+            phi, reward, cost, ridge_kappa, ema_tau, ridge_kappa_cost, cond_every,
+            ridge_stat_decay,
         )
 
     @torch.no_grad()

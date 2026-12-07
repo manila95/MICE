@@ -163,9 +163,25 @@ class GPUValueStudies:
     # ----------------------------------------------------------------- core rollout
     def _rollout(self, agent, normalizer, cfgs, states: dict, repeats: int, nominal: int,
                  discount_r: float, discount_c: float, bootstrap_threshold, tail_mode, reset_steps: bool,
-                 seeds=None, predict=None, average_pred_over_repeats: bool = False) -> list[dict]:
-        """MC rollouts from each of P states, ``repeats`` each; returns per-probe entries."""
-        horizon = _effective_rollout_horizon(nominal, discount_r, discount_c, bootstrap_threshold)
+                 seeds=None, predict=None, average_pred_over_repeats: bool = False,
+                 horizon: int | None = None, first_actions: torch.Tensor | None = None,
+                 q_of=None, first_obs: torch.Tensor | None = None) -> list[dict]:
+        """MC rollouts from each of P states, ``repeats`` each; returns per-probe entries.
+
+        ``horizon`` overrides the one derived from ``bootstrap_threshold`` (``tail_mode`` still
+        decides what happens to the tail). ``first_actions`` (P, act_dim), in the agent's [-1, 1]
+        scale, forces every repeat of probe p to open with that action -- an estimate of
+        ``Q(s_p, a_p)`` rather than ``E_a Q(s_p, a)`` -- and the prediction is then ``q_of(obs,
+        a_p)`` (see :func:`omnisafe.utils.value_eval.make_q_eval`), identical across repeats.
+        ``first_obs`` (P, obs_dim), raw, replaces the restored state's observation for that
+        prediction: the accelerometer is recomputed by the contact solve on restore and can differ
+        from the reading the action was actually chosen on (see onpolicy_sa_study).
+        """
+        if horizon is None:
+            horizon = _effective_rollout_horizon(nominal, discount_r, discount_c, bootstrap_threshold)
+        horizon = int(horizon)
+        if first_actions is not None and q_of is None:
+            raise ValueError('first_actions needs q_of to score Q(s, a) for the forced action')
         if horizon < nominal and tail_mode not in ('bootstrap', 'drop'):
             raise ValueError("bootstrap_threshold truncates the rollout: set tail_mode='drop' or 'bootstrap'")
         bootstrap_tail = tail_mode == 'bootstrap'
@@ -180,6 +196,8 @@ class GPUValueStudies:
         n = self._wave_size(total)
         env = self._env(n)
         policy = self._policy(agent, normalizer, env, predict)
+        act_low = torch.as_tensor(env.action_space.low, dtype=torch.float32, device=env.device)
+        act_high = torch.as_tensor(env.action_space.high, dtype=torch.float32, device=env.device)
         task_state = torch.arange(total) // repeats
         per_task: list[dict] = [None] * total  # type: ignore[list-item]
         for start in range(0, total, n):
@@ -188,6 +206,15 @@ class GPUValueStudies:
             src = torch.cat([task_state[ids], task_state[ids[:1]].expand(n - m)]).to(env.device)
             obs_raw = env.set_state({k: v.to(env.device)[src] for k, v in states.items()}, reset_steps=reset_steps)
             obs, act, v_r, v_c, logp, env_act = policy(obs_raw)
+            if first_actions is not None:
+                if first_obs is not None:
+                    obs = first_obs.to(device=obs.device, dtype=obs.dtype)[src.to(obs.device)]
+                    if normalizer is not None:
+                        obs = normalizer.normalize(obs, update=False)
+                act = first_actions.to(device=obs.device, dtype=obs.dtype)[src.to(obs.device)]
+                q_r, q_c = q_of(obs, act)
+                v_r, v_c = q_r.reshape(-1), q_c.reshape(-1)
+                env_act = act_low + (act_high - act_low) * (act.to(env.device) + 1) / 2  # ActionScale
             obs0, act0 = obs.cpu(), act.cpu()
             r_seq = torch.zeros(horizon, n, device=env.device)
             c_seq = torch.zeros(horizon, n, device=env.device)
@@ -328,6 +355,102 @@ class GPUValueStudies:
         stats, raw = _assemble(probes, repeats, '')
         raw.pop('probe_seeds', None)
         return stats, raw
+
+    def onpolicy_sa_study(self, agent, normalizer, cfgs, states: dict, actions: torch.Tensor,
+                          traj_ids, repeats: int, discount_r: float, discount_c: float,
+                          tail_weight: float, prefix: str = 'OnPolicyMC/',
+                          observations: torch.Tensor | None = None):
+        """Q(s, a) against truncated MC returns at (s, a) pairs captured from training rollouts.
+
+        ``states`` are full simulator snapshots taken from the TRAINING env right before the
+        logged ``actions`` were applied, so the pairs follow the behaviour policy's state
+        distribution rather than episode starts. Each pair is rolled out ``repeats`` times: the
+        logged action first, then the current stochastic policy, for ``H`` steps -- the smallest
+        ``H`` with ``max(gamma_r, gamma_c)^H <= tail_weight`` -- and the tail is DROPPED (no
+        critic bootstrap, so the reference stays independent of the critic it scores). The
+        episode clock is restarted so a pair captured late in an episode still gets all ``H``.
+
+        ``observations`` are the raw observations the logged actions were chosen on, and Q is
+        scored on them. Restoring a snapshot reproduces every observation key exactly EXCEPT the
+        accelerometer, which comes out of the contact solve; mujoco_warp's contact solve differs
+        slightly with the world slot a state lands in, so the restored reading can be off by
+        several m/s^2 even though positions and velocities are exact. The same sensitivity makes
+        the continuation chaotic at the solver-tolerance level (as the env's README documents for
+        CPU-vs-CPU runs 1e-6 apart) -- the MC reference is a distribution over rollouts anyway,
+        exactly as in the s0 study, which broadcasts one state into many world slots too.
+
+        The snapshots carry no CPU goal-RNG stream, so future goal positions are drawn
+        independently per repeat: the reference is Q marginalized over future goals, which is
+        what an observation-based critic can represent -- a different estimand from the s0
+        study's ``rng_replay`` one, hence the separate prefix.
+
+        Besides the shared ``_assemble`` statistics this reports Spearman correlations and a
+        within-trajectory correlation (both sides demeaned per ``traj_ids`` group): pairs from
+        one episode are strongly correlated, so the pooled Pearson mixes "which episode" with
+        "which state within it", and the demeaned number isolates the latter.
+        """
+        from omnisafe.utils.value_eval import make_q_eval, make_q_predict  # noqa: PLC0415
+
+        t0 = time.time()
+        gamma = max(float(discount_r), float(discount_c))
+        horizon = int(math.ceil(math.log(tail_weight) / math.log(gamma))) if gamma < 1.0 else None
+        P = int(actions.shape[0])
+        env = self._env(self._wave_size(P * repeats))
+        if horizon is None or horizon > env.num_steps:
+            horizon = env.num_steps
+        probes = self._rollout(agent, normalizer, cfgs, states, repeats, env.num_steps, discount_r, discount_c,
+                               None, 'drop', reset_steps=True, horizon=horizon,
+                               # every later step: the current stochastic policy, via the same Q
+                               # closure the s0 study uses (an off-policy agent has no V-style step)
+                               predict=make_q_predict(agent),
+                               first_actions=actions, q_of=make_q_eval(agent),
+                               first_obs=observations)
+        self.timing['onpolicy_rollout'] = time.time() - t0
+        stats, raw = _assemble(probes, repeats, prefix)
+        raw.pop('probe_seeds', None)
+        raw['traj_ids'] = [str(t) for t in traj_ids]
+        groups: dict = {}
+        for i, t in enumerate(raw['traj_ids']):
+            groups.setdefault(t, []).append(i)
+        for stream in ('r', 'c'):
+            pred = np.asarray(raw[stream]['pred'], dtype=np.float64)
+            true = np.asarray(raw[stream]['mc_mean'], dtype=np.float64)
+            stats[f'{prefix}Spearman_{stream}'] = _pearson(_rankdata(pred), _rankdata(true))
+            pd_, td_ = pred.copy(), true.copy()
+            for members in groups.values():
+                pd_[members] -= pred[members].mean()
+                td_[members] -= true[members].mean()
+            stats[f'{prefix}CorrelationWithinTraj_{stream}'] = _pearson(pd_, td_)
+        stats[f'{prefix}NumTrajectories'] = float(len(groups))
+        stats[f'{prefix}Horizon'] = float(horizon)
+        stats[f'{prefix}TailWeight'] = float(gamma ** horizon)
+        raw['horizon'] = horizon
+        return stats, raw
+
+
+def _rankdata(x: np.ndarray) -> np.ndarray:
+    """Ranks with ties averaged (scipy.stats.rankdata's default), without a scipy dependency.
+
+    Ties are the norm for the cost stream -- many pairs have an MC cost of exactly 0 -- and
+    arbitrary tie-breaking would invent an ordering among them.
+    """
+    order = np.argsort(x, kind='mergesort')
+    ranks = np.empty(len(x), dtype=np.float64)
+    xs = x[order]
+    i = 0
+    while i < len(x):
+        j = i
+        while j + 1 < len(x) and xs[j + 1] == xs[i]:
+            j += 1
+        ranks[order[i:j + 1]] = 0.5 * (i + j) + 1.0
+        i = j + 1
+    return ranks
+
+
+def _pearson(a: np.ndarray, b: np.ndarray) -> float:
+    if len(a) < 2 or a.std() <= 0 or b.std() <= 0:
+        return float('nan')
+    return float(np.corrcoef(a, b)[0, 1])
 
 
 def gpu_env_kwargs(env_cfgs: dict) -> dict:
