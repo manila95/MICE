@@ -353,6 +353,15 @@ if __name__ == '__main__':
         choices=['td_zero', 'td_zero_gae', 'gae', 'gae-rtg', 'vtrace', 'plain', 'reinforce'],
         help='Advantage estimation method for cost; defaults to --adv-estimation-method if unset',
     )
+    parser.add_argument(
+        '--preset',
+        type=str,
+        default=None,
+        metavar='NAME',
+        help='SACLag only: a named combination of its constraint switches, e.g. "cal" or '
+        '"coxq", or a comma-separated list of steps such as "ucb,alm". See '
+        'omnisafe/utils/offpolicy_presets.py. Explicit --algo_cfgs:... flags override it.',
+    )
     args, unparsed_args = parser.parse_known_args()
     # Handle both '--key value' and '--key=value' (wandb sweep format).
     # Keys may use '.' or ':' as hierarchy separator, and '-' or '_' between words.
@@ -425,6 +434,7 @@ if __name__ == '__main__':
     gpu_env = opt.pop("gpu_env")
     sim_device = opt.pop("sim_device")
     use_env_cfgs = opt.pop("use_env_cfgs")
+    preset = opt.pop("preset")
     # vars(args) is handed over as train_terminal_cfgs, which is applied *after* the yaml --
     # so leaving an argparse default in here silently overrides the per-environment block
     # (SafeMetaDrive's total_steps, say). Drop it when the flag was not actually passed.
@@ -445,6 +455,13 @@ if __name__ == '__main__':
         if deferred:
             print(f'[use-env-cfgs] deferring to the {env_id_name} block for: {sorted(deferred)}')
     custom_cfgs = {}
+    if preset is not None:
+        if args.algo != 'SACLag':
+            raise SystemExit(f'--preset configures SACLag, but --algo is {args.algo}.')
+        from omnisafe.utils.offpolicy_presets import preset_cfgs
+
+        # Applied first, so that any flag typed on the command line overrides the preset.
+        update_dict(custom_cfgs, preset_cfgs(preset))
     for k, v in unparsed_args.items():
         update_dict(custom_cfgs, custom_cfgs_to_dict(k, v))
     if constant_cost is not None:

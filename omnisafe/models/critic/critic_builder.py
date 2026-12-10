@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from omnisafe.models.base import Critic
 from omnisafe.models.critic.q_critic import QCritic
+from omnisafe.models.critic.quantile_q_critic import QuantileQCritic
 from omnisafe.models.critic.v_critic import VCritic
 from omnisafe.typing import Activation, CriticType, InitFunction, OmnisafeSpace
 
@@ -71,6 +72,7 @@ class CriticBuilder:
         ensemble_method: str = 'none',
         stream: str = 'r',
         beta_init: float = 0.0,
+        num_quantiles: int = 32,
     ) -> None:
         """Initialize an instance of :class:`CriticBuilder`."""
         self._obs_space: OmnisafeSpace = obs_space
@@ -89,6 +91,8 @@ class CriticBuilder:
         self._ensemble_method: str = ensemble_method
         self._stream: str = stream
         self._beta_init: float = beta_init
+        # quantile-q-critic-only: quantiles predicted per member (see QuantileQCritic).
+        self._num_quantiles: int = num_quantiles
 
     def build_critic(
         self,
@@ -118,6 +122,16 @@ class CriticBuilder:
                 num_critics=self._num_critics,
                 use_obs_encoder=self._use_obs_encoder,
             )
+        if critic_type == 'q_quantile':
+            return QuantileQCritic(
+                obs_space=self._obs_space,
+                act_space=self._act_space,
+                hidden_sizes=self._hidden_sizes,
+                activation=self._activation,
+                weight_initialization_mode=self._weight_initialization_mode,
+                num_critics=self._num_critics,
+                num_quantiles=self._num_quantiles,
+            )
         if critic_type == 'v':
             return VCritic(
                 obs_space=self._obs_space,
@@ -136,5 +150,5 @@ class CriticBuilder:
 
         raise NotImplementedError(
             f'critic_type "{critic_type}" is not implemented.'
-            'Available critic types are: "q", "v".',
+            'Available critic types are: "q", "q_quantile", "v".',
         )

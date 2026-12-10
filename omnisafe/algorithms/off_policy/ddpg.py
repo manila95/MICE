@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, Callable
 
 from tqdm import tqdm
 
@@ -34,6 +34,7 @@ from omnisafe.envs.core import env_kwargs
 from omnisafe.envs.core import make as make_env
 from omnisafe.envs.wrapper import ActionScale, AutoReset, ObsNormalize, TimeLimit, Unsqueeze
 from omnisafe.utils.critic_ensemble import aggregate as aggregate_critic_ensemble
+from omnisafe.utils.quantile import cvar_head, quantile_huber_loss, truncated_atoms
 from omnisafe.utils.eval_data_dump import log_eval_data_to_wandb, save_eval_data
 from omnisafe.utils.value_eval import (
     _find_obs_normalizer,
@@ -392,6 +393,7 @@ class DDPG(BaseAlgo):
                     buffer=self._buf,
                     logger=self._logger,
                     use_rand_action=(step <= self._cfgs.algo_cfgs.start_learning_steps),
+                    explore_fn=self._exploration_policy(),
                 )
                 rollout_time += time.time() - rollout_start
 
@@ -849,6 +851,10 @@ class DDPG(BaseAlgo):
                 data['next_obs'],
             )
 
+            # The actions the batch actually took, for losses that are handed only `obs` but
+            # need the critic's value at the stored action (see SACLag._loss_pi).
+            self._batch_act = act
+
             # update_cycle=1 runs this whole block once per environment *step*, so every
             # successor-representation hook below is paid steps_per_epoch times an epoch.
             # The on-policy path it was ported from runs them once per epoch. sr_update_every
@@ -1226,6 +1232,121 @@ class DDPG(BaseAlgo):
         beta = float(getattr(self._cfgs.algo_cfgs, 'cost_ensemble_beta', 1.0))
         return aggregate_critic_ensemble(torch.stack(values, dim=0), method, 'c', beta)
 
+    def _exploration_policy(self) -> Callable[[torch.Tensor], torch.Tensor] | None:
+        """The policy that collects data, when it is not the policy being learned.
+
+        Returns:
+            A map from observations to the actions to execute, or ``None`` to sample from the
+            agent's own policy -- which is what every algorithm does unless it overrides this.
+        """
+        return None
+
+    def _cost_members(
+        self,
+        critic: nn.Module,
+        obs: torch.Tensor,
+        act: torch.Tensor,
+    ) -> list[torch.Tensor]:
+        """One scalar cost estimate per ensemble member, whatever kind of critic it is.
+
+        A scalar critic's members already are scalars. A quantile critic's members are
+        distributions, read out with :func:`cvar_head`: the mean of the upper
+        ``cost_cvar_alpha`` share of each member's quantiles. ``cost_cvar_alpha: 1.0`` is the
+        plain mean; smaller values constrain the cost tail instead, as WCSAC and COX-Q do.
+
+        Args:
+            critic (nn.Module): The cost critic or its target.
+            obs (torch.Tensor): Observations.
+            act (torch.Tensor): Actions.
+
+        Returns:
+            Per-member ``(B,)`` cost estimates, ready for :meth:`_aggregate_cost_q`.
+        """
+        if hasattr(critic, 'quantiles'):
+            alpha = float(getattr(self._cfgs.algo_cfgs, 'cost_cvar_alpha', 1.0))
+            return [cvar_head(q, alpha) for q in critic.quantiles(obs, act)]
+        return critic(obs, act)
+
+    def _cost_q(self, critic: nn.Module, obs: torch.Tensor, act: torch.Tensor) -> torch.Tensor:
+        """The cost estimate the actor and the multiplier consume: members, then aggregation."""
+        return self._aggregate_cost_q(self._cost_members(critic, obs, act))
+
+    def _cost_critic_loss(
+        self,
+        obs: torch.Tensor,
+        action: torch.Tensor,
+        cost: torch.Tensor,
+        done: torch.Tensor,
+        next_obs: torch.Tensor,
+        next_action: torch.Tensor,
+    ) -> torch.Tensor:
+        """The TD loss of the cost critic, summed over ensemble members.
+
+        ``cost_target_mode`` decides what each member bootstraps from:
+
+        - ``'shared'``: every member regresses onto one target built from the *aggregated*
+          next value. Whatever pessimism the aggregation carries is fed back through the
+          bootstrap, and the members are pulled toward each other.
+        - ``'per_member'``: each member bootstraps from its own target network and nothing
+          else, as in CAL (Wu et al., ICLR 2024). The members stay independent, so their
+          spread remains a usable uncertainty signal, and pessimism enters only where the
+          ensemble is read out.
+
+        For a quantile critic the same two modes apply to atoms instead of scalars: ``'shared'``
+        pools every member's target atoms (the TQC target), ``'per_member'`` uses the member's
+        own. Either way ``tqc_drop_cost`` atoms per member are dropped from the *bottom*.
+
+        Args:
+            obs (torch.Tensor): The ``observation`` sampled from buffer.
+            action (torch.Tensor): The ``action`` sampled from buffer.
+            cost (torch.Tensor): The ``cost`` sampled from buffer.
+            done (torch.Tensor): The ``terminated`` sampled from buffer.
+            next_obs (torch.Tensor): The ``next observation`` sampled from buffer.
+            next_action (torch.Tensor): The policy's action at ``next_obs``.
+
+        Returns:
+            The scalar loss.
+        """
+        mode = str(getattr(self._cfgs.algo_cfgs, 'cost_target_mode', 'shared'))
+        if mode not in ('shared', 'per_member'):
+            raise ValueError(
+                f'Unknown algo_cfgs.cost_target_mode "{mode}"; expected "shared" or "per_member".',
+            )
+        gamma = self._cfgs.algo_cfgs.gamma
+        critic = self._actor_critic.cost_critic
+        target_critic = self._actor_critic.target_cost_critic
+
+        if hasattr(critic, 'quantiles'):
+            drop = int(getattr(self._cfgs.algo_cfgs, 'tqc_drop_cost', 0))
+            with torch.no_grad():
+                next_quantiles = target_critic.quantiles(next_obs, next_action)
+                if mode == 'per_member':
+                    next_atoms = [truncated_atoms([q], drop, 'bottom') for q in next_quantiles]
+                else:
+                    next_atoms = [truncated_atoms(next_quantiles, drop, 'bottom')] * len(
+                        next_quantiles,
+                    )
+                targets = [
+                    cost[:, None] + gamma * (1 - done)[:, None] * atoms for atoms in next_atoms
+                ]
+            return sum(
+                quantile_huber_loss(q, target)
+                for q, target in zip(critic.quantiles(obs, action), targets)
+            )
+
+        with torch.no_grad():
+            next_members = target_critic(next_obs, next_action)
+            if mode == 'per_member':
+                next_values = list(next_members)
+            else:
+                next_values = [self._aggregate_cost_q(next_members)] * len(next_members)
+            targets = [cost + gamma * (1 - done) * value for value in next_values]
+        # Summed, not averaged, exactly as SAC trains its reward twins: each member's
+        # gradient is then unchanged by how many members there are.
+        return sum(
+            nn.functional.mse_loss(q, target) for q, target in zip(critic(obs, action), targets)
+        )
+
     def _update_cost_critic(
         self,
         obs: torch.Tensor,
@@ -1249,16 +1370,9 @@ class DDPG(BaseAlgo):
         """
         with torch.no_grad():
             next_action = self._actor_critic.actor.predict(next_obs, deterministic=True)
-            next_q_value_c = self._aggregate_cost_q(
-                self._actor_critic.target_cost_critic(next_obs, next_action),
-            )
-            target_q_value_c = cost + self._cfgs.algo_cfgs.gamma * (1 - done) * next_q_value_c
-        q_values_c = self._actor_critic.cost_critic(obs, action)
-        # Every member is regressed onto the same target, exactly as SAC trains its reward
-        # twins: summed, not averaged, so each member's gradient is unchanged by how many
-        # members there are.
-        loss = sum(nn.functional.mse_loss(q, target_q_value_c) for q in q_values_c)
-        q_value_c = self._aggregate_cost_q(q_values_c)
+        loss = self._cost_critic_loss(obs, action, cost, done, next_obs, next_action)
+        with torch.no_grad():
+            q_value_c = self._cost_q(self._actor_critic.cost_critic, obs, action)
 
         if self._cfgs.algo_cfgs.use_critic_norm:
             for param in self._actor_critic.cost_critic.parameters():

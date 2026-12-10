@@ -21,6 +21,7 @@ from torch.nn.utils.clip_grad import clip_grad_norm_
 from omnisafe.algorithms import registry
 from omnisafe.algorithms.off_policy.ddpg import DDPG
 from omnisafe.models.actor_critic.constraint_actor_q_critic import ConstraintActorQCritic
+from omnisafe.utils.quantile import quantile_huber_loss, truncated_atoms
 
 
 @registry.register
@@ -116,18 +117,40 @@ class SAC(DDPG):
         with torch.no_grad():
             next_action = self._actor_critic.actor.predict(next_obs, deterministic=False)
             next_logp = self._actor_critic.actor.log_prob(next_action)
-            next_q1_value_r, next_q2_value_r = self._actor_critic.target_reward_critic(
-                next_obs,
-                next_action,
-            )
-            next_q_value_r = torch.min(next_q1_value_r, next_q2_value_r) - next_logp * self._alpha
-            target_q_value_r = reward + self._cfgs.algo_cfgs.gamma * (1 - done) * next_q_value_r
+        if hasattr(self._actor_critic.reward_critic, 'quantiles'):
+            # TQC (Kuznetsov et al. 2020): pool the members' target atoms, drop the top
+            # tqc_drop_reward per member, and regress every member onto what is left.
+            drop = int(getattr(self._cfgs.algo_cfgs, 'tqc_drop_reward', 0))
+            with torch.no_grad():
+                next_atoms = truncated_atoms(
+                    self._actor_critic.target_reward_critic.quantiles(next_obs, next_action),
+                    drop,
+                    'top',
+                )
+                target_atoms = reward[:, None] + self._cfgs.algo_cfgs.gamma * (
+                    1 - done
+                )[:, None] * (next_atoms - next_logp[:, None] * self._alpha)
+            quantiles_r = self._actor_critic.reward_critic.quantiles(obs, action)
+            loss = sum(quantile_huber_loss(q, target_atoms) for q in quantiles_r)
+            q1_value_r = quantiles_r[0].mean(dim=-1)
+        else:
+            with torch.no_grad():
+                next_q1_value_r, next_q2_value_r = self._actor_critic.target_reward_critic(
+                    next_obs,
+                    next_action,
+                )
+                next_q_value_r = (
+                    torch.min(next_q1_value_r, next_q2_value_r) - next_logp * self._alpha
+                )
+                target_q_value_r = (
+                    reward + self._cfgs.algo_cfgs.gamma * (1 - done) * next_q_value_r
+                )
 
-        q1_value_r, q2_value_r = self._actor_critic.reward_critic(obs, action)
-        loss = nn.functional.mse_loss(q1_value_r, target_q_value_r) + nn.functional.mse_loss(
-            q2_value_r,
-            target_q_value_r,
-        )
+            q1_value_r, q2_value_r = self._actor_critic.reward_critic(obs, action)
+            loss = nn.functional.mse_loss(q1_value_r, target_q_value_r) + nn.functional.mse_loss(
+                q2_value_r,
+                target_q_value_r,
+            )
 
         if self._cfgs.algo_cfgs.use_critic_norm:
             for param in self._actor_critic.reward_critic.parameters():
@@ -206,8 +229,26 @@ class SAC(DDPG):
         """
         action = self._actor_critic.actor.predict(obs, deterministic=False)
         log_prob = self._actor_critic.actor.log_prob(action)
-        q1_value_r, q2_value_r = self._actor_critic.reward_critic(obs, action)
-        return (self._alpha * log_prob - torch.min(q1_value_r, q2_value_r)).mean()
+        return (self._alpha * log_prob - self._reward_q_pi(obs, action)).mean()
+
+    def _reward_q_pi(self, obs: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
+        """The reward value the actor climbs.
+
+        With the usual twin critics this is their minimum. A quantile critic controls
+        overestimation in its target instead (by dropping the top atoms), so its members are
+        simply averaged, as in TQC.
+
+        Args:
+            obs (torch.Tensor): Observations.
+            action (torch.Tensor): The policy's actions at ``obs``, with gradient.
+
+        Returns:
+            ``(B,)`` reward value.
+        """
+        values = self._actor_critic.reward_critic(obs, action)
+        if hasattr(self._actor_critic.reward_critic, 'quantiles'):
+            return torch.stack(values, dim=0).mean(dim=0)
+        return torch.min(values[0], values[1])
 
     def _log_when_not_update(self) -> None:
         """Log default value when not update."""

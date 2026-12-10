@@ -22,7 +22,7 @@ from copy import deepcopy
 import torch
 from torch import nn, optim
 
-from omnisafe.models.actor_critic.actor_q_critic import ActorQCritic
+from omnisafe.models.actor_critic.actor_q_critic import ActorQCritic, q_critic_type
 from omnisafe.models.base import Critic
 from omnisafe.models.critic.critic_builder import CriticBuilder
 from omnisafe.models.critic.successor_representation_critic import (
@@ -131,6 +131,13 @@ class ConstraintActorQCritic(ActorQCritic):
             )
 
         if self._use_sr:
+            for stream in ('reward', 'cost'):
+                if q_critic_type(model_cfgs, stream) != 'q':
+                    raise NotImplementedError(
+                        f'model_cfgs.critic.{stream}_critic_type "quantile" cannot be combined '
+                        'with use_successor_representation: the SR critic reads a scalar value '
+                        'off successor features and has no quantile head.',
+                    )
             self._build_successor_representation_critics(obs_space, act_space, model_cfgs)
             return
 
@@ -147,7 +154,8 @@ class ConstraintActorQCritic(ActorQCritic):
             weight_initialization_mode=model_cfgs.weight_initialization_mode,
             num_critics=int(getattr(model_cfgs.critic, 'num_critics_cost', 1)),
             use_obs_encoder=False,
-        ).build_critic('q')
+            num_quantiles=int(getattr(model_cfgs.critic, 'num_quantiles', 32)),
+        ).build_critic(q_critic_type(model_cfgs, 'cost'))
         self.target_cost_critic: Critic = deepcopy(self.cost_critic)
         for param in self.target_cost_critic.parameters():
             param.requires_grad = False

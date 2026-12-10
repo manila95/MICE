@@ -96,7 +96,11 @@ class Lagrange:
             lr=lambda_lr,
         )
 
-    def compute_lambda_loss(self, mean_ep_cost: float) -> torch.Tensor:
+    def compute_lambda_loss(
+        self,
+        mean_ep_cost: float,
+        cost_limit: float | None = None,
+    ) -> torch.Tensor:
         """Penalty loss for Lagrange multiplier.
 
         .. note::
@@ -105,13 +109,17 @@ class Lagrange:
 
         Args:
             mean_ep_cost (float): mean episode cost.
+            cost_limit (float or None, optional): The limit to compare against, when the cost
+                estimate is not in the units of ``self.cost_limit`` -- a discounted critic value
+                against a discounted limit, say. Defaults to None, meaning ``self.cost_limit``.
 
         Returns:
             Penalty loss for Lagrange multiplier.
         """
-        return -self.lagrangian_multiplier * (mean_ep_cost - self.cost_limit)
+        limit = self.cost_limit if cost_limit is None else cost_limit
+        return -self.lagrangian_multiplier * (mean_ep_cost - limit)
 
-    def update_lagrange_multiplier(self, Jc: float) -> None:
+    def update_lagrange_multiplier(self, Jc: float, cost_limit: float | None = None) -> None:
         r"""Update Lagrange multiplier (lambda).
 
         We update the Lagrange multiplier by minimizing the penalty loss, which is defined as:
@@ -125,9 +133,11 @@ class Lagrange:
 
         Args:
             Jc (float): mean episode cost.
+            cost_limit (float or None, optional): Limit to compare ``Jc`` against instead of
+                ``self.cost_limit``; see :meth:`compute_lambda_loss`. Defaults to None.
         """
         self.lambda_optimizer.zero_grad()
-        lambda_loss = self.compute_lambda_loss(Jc)
+        lambda_loss = self.compute_lambda_loss(Jc, cost_limit)
         lambda_loss.backward()
         self.lambda_optimizer.step()
         self.lagrangian_multiplier.data.clamp_(

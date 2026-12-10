@@ -51,12 +51,15 @@ def aggregate(raw: torch.Tensor, method: str, stream: str, beta: float) -> torch
     Args:
         raw: ``(num_critics, B)`` stacked raw predictions, one row per ensemble member.
         method: ``'none'`` (no correction -- just the first member, for parity with the
-            single-critic baseline), ``'cdq'``, ``'gpl'``, or ``'top'``.
+            single-critic baseline), ``'mean'`` (the plain ensemble mean: variance reduction
+            with no pessimism), ``'cdq'``, ``'ucb'`` (``mean +/- beta * std`` with a fixed
+            ``beta``, the read-out CAL uses), ``'gpl'``, or ``'top'``.
         stream: ``'r'`` (reward -- biased toward the ensemble's low end) or ``'c'`` (cost --
             biased toward the high end). See the module docstring for why these directions are
             opposite and not independently configurable.
-        beta: The current pessimism/conservatism coefficient (only read under ``'gpl'``/``'top'``;
-            ignored under ``'none'``/``'cdq'``, which don't have one).
+        beta: The current pessimism/conservatism coefficient (only read under
+            ``'ucb'``/``'gpl'``/``'top'``; ignored under ``'none'``/``'mean'``/``'cdq'``, which
+            don't have one).
 
     Returns:
         ``(B,)`` aggregated prediction.
@@ -64,16 +67,18 @@ def aggregate(raw: torch.Tensor, method: str, stream: str, beta: float) -> torch
     assert stream in ('r', 'c'), f"stream must be 'r' or 'c', got {stream!r}"
     if method == 'none' or raw.shape[0] == 1:
         return raw[0]
+    if method == 'mean':
+        return raw.mean(dim=0)
     if method == 'cdq':
         # Reward: pessimistic -> the lower of the ensemble's disagreeing estimates.
         # Cost: conservative -> the higher of the ensemble's disagreeing estimates.
         return raw.min(dim=0).values if stream == 'r' else raw.max(dim=0).values
-    if method in ('gpl', 'top'):
+    if method in ('ucb', 'gpl', 'top'):
         mean = raw.mean(dim=0)
         std = raw.std(dim=0, unbiased=raw.shape[0] > 1)
         sign = -1.0 if stream == 'r' else 1.0
         return mean + sign * float(beta) * std
-    raise ValueError(f"unknown critic_ensemble_method {method!r}, expected 'none'/'cdq'/'gpl'/'top'")
+    raise ValueError(f"unknown critic_ensemble_method {method!r}, expected 'none'/'mean'/'cdq'/'ucb'/'gpl'/'top'")
 
 
 class GPLBetaAdapter:

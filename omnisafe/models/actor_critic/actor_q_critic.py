@@ -29,6 +29,30 @@ from omnisafe.typing import OmnisafeSpace
 from omnisafe.utils.config import ModelConfig
 
 
+def q_critic_type(model_cfgs: ModelConfig, stream: str) -> str:
+    """The Q-critic class a config asks for, on the reward or the cost side.
+
+    ``model_cfgs.critic.reward_critic_type`` / ``cost_critic_type`` select ``'mlp'`` (a scalar
+    :class:`QCritic`, the default) or ``'quantile'`` (a :class:`QuantileQCritic`). The two sides
+    are independent, so a quantile cost critic can be paired with the usual twin reward critics.
+
+    Args:
+        model_cfgs (ModelConfig): The model configurations.
+        stream (str): ``'reward'`` or ``'cost'``.
+
+    Returns:
+        The ``critic_type`` to hand to :meth:`CriticBuilder.build_critic`.
+    """
+    kind = str(getattr(model_cfgs.critic, f'{stream}_critic_type', 'mlp'))
+    if kind == 'mlp':
+        return 'q'
+    if kind == 'quantile':
+        return 'q_quantile'
+    raise ValueError(
+        f'Unknown model_cfgs.critic.{stream}_critic_type "{kind}"; expected "mlp" or "quantile".',
+    )
+
+
 class ActorQCritic(nn.Module):
     """Class for ActorQCritic.
 
@@ -86,7 +110,8 @@ class ActorQCritic(nn.Module):
             weight_initialization_mode=model_cfgs.weight_initialization_mode,
             num_critics=model_cfgs.critic.num_critics,
             use_obs_encoder=False,
-        ).build_critic(critic_type='q')
+            num_quantiles=int(getattr(model_cfgs.critic, 'num_quantiles', 32)),
+        ).build_critic(critic_type=q_critic_type(model_cfgs, 'reward'))
         self.target_reward_critic: Critic = deepcopy(self.reward_critic)
         for param in self.target_reward_critic.parameters():
             param.requires_grad = False

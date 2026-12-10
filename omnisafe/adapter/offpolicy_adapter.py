@@ -16,7 +16,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+from collections import deque
+from typing import Any, Callable
 
 import torch
 
@@ -66,6 +67,10 @@ class OffPolicyAdapter(OnlineAdapter):
         super().__init__(env_id, num_envs, seed, cfgs)
         self._current_obs, _ = self.reset()
         self._max_ep_len: int = 1000
+        # Per-step cost of the most recent rollout steps (each entry is the mean over the
+        # parallel envs), for consumers that need a near-on-policy cost rate -- see
+        # recent_cost_rate. Unbounded until set_recent_cost_window gives it a length.
+        self._recent_costs: deque[float] = deque(maxlen=1)
         # Cumulative over the whole run, so they are set up before the first _reset_log and
         # never cleared by it. An episode counts as a violation when its cost exceeds the
         # configured limit; with no lagrange_cfgs the limit is 0, so any cost at all counts.
@@ -171,6 +176,7 @@ class OffPolicyAdapter(OnlineAdapter):
         buffer: VectorOffPolicyBuffer,
         logger: Logger,
         use_rand_action: bool,
+        explore_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> None:
         """Rollout the environment and store the data in the buffer.
 
@@ -185,6 +191,10 @@ class OffPolicyAdapter(OnlineAdapter):
             buffer (VectorOnPolicyBuffer): Vector on-policy buffer.
             logger (Logger): Logger, to log ``EpRet``, ``EpCost``, ``EpLen``.
             use_rand_action (bool): Whether to use random action.
+            explore_fn (callable or None, optional): Maps the current observations to the
+                actions to execute, replacing a sample from the agent's own policy. This is how
+                an algorithm collects data with an exploration policy that differs from the one
+                it is learning. Ignored while ``use_rand_action`` is set. Defaults to None.
         """
         for _ in range(rollout_step):
             if use_rand_action:
@@ -194,11 +204,14 @@ class OffPolicyAdapter(OnlineAdapter):
                 act = (
                     torch.rand(self._env.num_envs, *self.action_space.shape) * 2 - 1  # type: ignore
                 ).to(self._device)
+            elif explore_fn is not None:
+                act = explore_fn(self._current_obs)
             else:
                 act = agent.step(self._current_obs, deterministic=False)
             next_obs, reward, cost, terminated, truncated, info = self.step(act)
 
             self._log_value(reward=reward, cost=cost, info=info)
+            self._recent_costs.append(float(info.get('original_cost', cost).mean()))
             real_next_obs = next_obs.clone()
             for idx, done in enumerate(torch.logical_or(terminated, truncated)):
                 if done:
@@ -266,6 +279,27 @@ class OffPolicyAdapter(OnlineAdapter):
                 'Metrics/EpLen': self._ep_len[idx],
             },
         )
+
+    @property
+    def max_episode_steps(self) -> int:
+        """The environment's episode length, falling back to 1000 when it declares none."""
+        steps = getattr(self._env, 'max_episode_steps', None)
+        return int(steps) if steps else self._max_ep_len
+
+    def set_recent_cost_window(self, rollout_steps: int) -> None:
+        """Keep the per-step cost of the last ``rollout_steps`` rollout steps."""
+        self._recent_costs = deque(self._recent_costs, maxlen=max(1, int(rollout_steps)))
+
+    @property
+    def recent_cost_rate(self) -> float | None:
+        """Mean cost per environment step over the recent window, or None before it fills.
+
+        This is the cost the *behaviour* policy is actually paying, which for an off-policy
+        learner with an exploration policy is not the cost of the policy being learned.
+        """
+        if len(self._recent_costs) < (self._recent_costs.maxlen or 1):
+            return None
+        return sum(self._recent_costs) / len(self._recent_costs)
 
     @property
     def safety_totals(self) -> dict[str, float]:

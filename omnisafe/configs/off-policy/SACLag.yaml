@@ -57,8 +57,53 @@ defaults:
     # take the min, because the conservative reading of a disputed cost is the
     # higher one. Needs num_critics_cost > 1 to do anything.
     cost_ensemble_method: none
-    # Pessimism coefficient, read only by gpl and top.
+    # Pessimism coefficient, read only by ucb, gpl and top.
     cost_ensemble_beta: 1.0
+    # ------------------------------------------------------------------------------------
+    # The switches below turn SACLag, one step at a time, into CAL (Wu et al., ICLR 2024)
+    # and COX-Q (Li, Spaan & Kooij, ICLR 2026). All are off by default, and they compose;
+    # experiments/offpolicy_presets.py names the combinations. cost_ensemble_method above
+    # also accepts 'mean' (plain ensemble mean) and 'ucb' (mean + beta * std, fixed beta).
+    #
+    # What each cost-ensemble member bootstraps from. 'shared': one target built from the
+    # aggregated next value, so the aggregation's pessimism is fed back through the bootstrap.
+    # 'per_member': each member's own target network, as in CAL, so the members stay
+    # independent and pessimism enters only where the ensemble is read out.
+    cost_target_mode: shared
+    # What drives the Lagrange multiplier. 'episode_cost': the logged training-episode cost
+    # against the raw cost limit. 'critic': the cost critic's value on the replay batch
+    # against the discounted limit, as in CAL and COX-Q. Needs cost_normalize: False.
+    lambda_source: episode_cost
+    # Episode length T used to convert the episode cost limit d into a limit on the
+    # discounted cost value, d * (1 - gamma^T) / (T * (1 - gamma)). null takes the
+    # environment's own declared episode length.
+    cost_limit_horizon: ~
+    # Coefficient c of CAL's augmented-Lagrangian term; 0 turns it off. The actor then uses
+    # lambda - min(c * (limit - Qc), lambda) in place of lambda. CAL and COX-Q use 10.
+    alm_coef: 0.0
+    # Divide the actor loss by (1 + lambda), as OmniSafe's SACLag always has. CAL does not.
+    actor_loss_normalize: True
+    # Quantile critics only (model_cfgs.critic.*_critic_type: quantile). Atoms dropped per
+    # member from the pooled target: the TOP for reward, the BOTTOM for cost.
+    tqc_drop_reward: 0
+    tqc_drop_cost: 0
+    # Quantile cost critic only: the actor and the multiplier read the mean of the upper
+    # cost_cvar_alpha share of the cost quantiles. 1.0 is the plain mean.
+    cost_cvar_alpha: 1.0
+    # COX exploration: collect data with the policy mean shifted toward an optimistic reward
+    # upper bound and an optimistic cost lower bound. Needs cost_normalize: False.
+    cox_exploration: False
+    # Optimism of the two bounds: mean + beta_reward * std and mean - beta_cost * std, the
+    # std taken across ensemble members.
+    cox_beta_reward: 3.0
+    cox_beta_cost: 3.0
+    # Largest and smallest trust-region step of the mean shift, and the learning rate at
+    # which the step adapts to the cost data collection is actually paying.
+    cox_step_max: 6.0
+    cox_step_min: 0.05
+    cox_step_lr: 0.0001
+    # Episodes' worth of recent environment steps that behaviour cost is averaged over.
+    cox_recent_episodes: 3.0
     # critic norm coefficient
     critic_norm_coeff: 0.001
     # The soft update coefficient
@@ -173,6 +218,12 @@ defaults:
       # Ensemble size for the COST critic, separate from num_critics above
       # (which is the reward twins). 1 reproduces the single cost network.
       num_critics_cost: 1
+      # 'mlp' (a scalar Q network) or 'quantile' (each member predicts num_quantiles quantiles
+      # of the return, trained with the quantile Huber loss). Set independently per side.
+      reward_critic_type: mlp
+      cost_critic_type: mlp
+      # Quantiles per member of a quantile critic
+      num_quantiles: 32
       # Size of hidden layers
       hidden_sizes: [256, 256]
       # Activation function
