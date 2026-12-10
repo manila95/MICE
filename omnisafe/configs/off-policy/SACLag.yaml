@@ -746,6 +746,15 @@ SafetyPointButton1-v0:
     eval_episodes: 0
   # algorithm configurations
   algo_cfgs:
+    # Button tasks resample the goal BUTTON, and the GPU simulator's CPU-RNG replay
+    # (SafetyNavigationGPU.set_state) is implemented for the goal and push families only --
+    # with replay left on, the s0 MC study raises NotImplementedError the first time it runs,
+    # several epochs into the run. Off, the study draws future goal buttons independently per
+    # rollout and so estimates V(s) marginalized over them. That is a different estimand from
+    # the CPU study's V(s, future goals), but nothing is lost by it here: there are no CPU
+    # Button numbers already collected for it to be incomparable with. The on-policy (s, a)
+    # study never replays the CPU stream and is unaffected either way.
+    gpu_value_eval_rng_replay: False
     # The value of alpha
     alpha: 0.00001
     # normalize cost
@@ -788,6 +797,15 @@ SafetyPointButton2-v0:
     eval_episodes: 0
   # algorithm configurations
   algo_cfgs:
+    # Button tasks resample the goal BUTTON, and the GPU simulator's CPU-RNG replay
+    # (SafetyNavigationGPU.set_state) is implemented for the goal and push families only --
+    # with replay left on, the s0 MC study raises NotImplementedError the first time it runs,
+    # several epochs into the run. Off, the study draws future goal buttons independently per
+    # rollout and so estimates V(s) marginalized over them. That is a different estimand from
+    # the CPU study's V(s, future goals), but nothing is lost by it here: there are no CPU
+    # Button numbers already collected for it to be incomparable with. The on-policy (s, a)
+    # study never replays the CPU stream and is unaffected either way.
+    gpu_value_eval_rng_replay: False
     # The value of alpha
     alpha: 0.00001
     # normalize cost

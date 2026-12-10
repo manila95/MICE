@@ -1023,9 +1023,19 @@ class SafetyNavigationGPU:
             self.steps[idx] = 0
         if 'rng_stream' in state:
             if self.family not in ('goal', 'push'):
-                raise NotImplementedError('CPU-RNG replay is implemented for Goal-style and Push tasks')
+                raise NotImplementedError(
+                    f'CPU-RNG replay is implemented for Goal-style and Push tasks, not the '
+                    f'{self.family!r} family ({self.env_id}). Callers that only need a state '
+                    f'restored should capture it without a stream (state_from_cpu(rng_stream=0)); '
+                    f'in OmniSafe that is algo_cfgs.gpu_value_eval_rng_replay: False, which makes '
+                    f'the s0 study estimate V(s) marginalized over future goals instead of '
+                    f"the CPU study's V(s, future goals).",
+                )
             if self._rects_multi_goal():
-                raise NotImplementedError('CPU-RNG replay needs a single goal placement rectangle')
+                raise NotImplementedError(
+                    f'CPU-RNG replay needs a single goal placement rectangle, but {self.env_id} '
+                    f'has several. See the note above on gpu_value_eval_rng_replay: False.',
+                )
             M = state['rng_stream'].shape[1]
             if self.rng_stream is None or self.rng_stream.shape[1] != M:
                 self.rng_stream = torch.zeros(self.num_envs, M, dtype=torch.float64, device=self.device)
