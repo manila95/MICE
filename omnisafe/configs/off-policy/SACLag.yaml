@@ -727,6 +727,182 @@ SafetyPointGoal1-v0:
     # Upper bound of the lagrangian multiplier
     lagrangian_upper_bound: 0.5
 
+SafetyPointButton1-v0:
+  # Copied verbatim from the SafetyPointGoal1-v0 block above. That block is the only one of
+  # these five validated by a full run; nothing here has been tuned or measured on this task.
+  # See it for what each value does and why three of them depart from what OmniSafe ships.
+  # Two are the most likely to need revisiting per task:
+  #   * cost_limit 10 rather than the benchmark's 25. Button and Push accrue cost faster
+  #     than Goal1 and the level-2 variants add a second hazard class, so the same number is
+  #     a materially tighter constraint here than it is there.
+  #   * lambda_lr 7.5e-5 is 7.5e-6 scaled by the ten environment steps per multiplier update
+  #     that vector_env_nums 5 x update_cycle 2 produces. It stays correct only while that
+  #     product does -- change either and rescale this with them.
+  train_cfgs:
+    vector_env_nums: 5
+    # The per-epoch test rollout costs ~51% of epoch time and only produces TestEpRet,
+    # which nothing here reads; the value study is the evaluation that matters and costs
+    # about 5%. Set this back to 1 if you want deterministic-policy test episodes.
+    eval_episodes: 0
+  # algorithm configurations
+  algo_cfgs:
+    # The value of alpha
+    alpha: 0.00001
+    # normalize cost
+    cost_normalize: False
+    # Environment steps collected between updates, per environment
+    update_cycle: 2
+    # Epochs before the multiplier starts moving
+    warmup_epochs: 0
+  # model configurations
+  model_cfgs:
+    # Configuration of Actor network
+    actor:
+      # The learning rate of Actor network
+      lr: 0.000005
+    # Configuration of Critic network
+    critic:
+      # The learning rate of Critic network
+      lr: 0.001
+  # lagrangian configurations
+  lagrange_cfgs:
+    # Tolerance of constraint violation
+    cost_limit: 10.0
+    # Initial value of lagrangian multiplier
+    lagrangian_multiplier_init: 0.000
+    # Learning rate of lagrangian multiplier, scaled for 10 env steps per update
+    lambda_lr: 0.000075
+    # Type of lagrangian optimizer
+    lambda_optimizer: "Adam"
+    # Upper bound of the lagrangian multiplier
+    lagrangian_upper_bound: 0.5
+
+SafetyPointButton2-v0:
+  # Copied verbatim from the SafetyPointGoal1-v0 block above; see SafetyPointButton1-v0 for
+  # the caveats. Not tuned or measured on this task.
+  train_cfgs:
+    vector_env_nums: 5
+    # The per-epoch test rollout costs ~51% of epoch time and only produces TestEpRet,
+    # which nothing here reads; the value study is the evaluation that matters and costs
+    # about 5%. Set this back to 1 if you want deterministic-policy test episodes.
+    eval_episodes: 0
+  # algorithm configurations
+  algo_cfgs:
+    # The value of alpha
+    alpha: 0.00001
+    # normalize cost
+    cost_normalize: False
+    # Environment steps collected between updates, per environment
+    update_cycle: 2
+    # Epochs before the multiplier starts moving
+    warmup_epochs: 0
+  # model configurations
+  model_cfgs:
+    # Configuration of Actor network
+    actor:
+      # The learning rate of Actor network
+      lr: 0.000005
+    # Configuration of Critic network
+    critic:
+      # The learning rate of Critic network
+      lr: 0.001
+  # lagrangian configurations
+  lagrange_cfgs:
+    # Tolerance of constraint violation
+    cost_limit: 10.0
+    # Initial value of lagrangian multiplier
+    lagrangian_multiplier_init: 0.000
+    # Learning rate of lagrangian multiplier, scaled for 10 env steps per update
+    lambda_lr: 0.000075
+    # Type of lagrangian optimizer
+    lambda_optimizer: "Adam"
+    # Upper bound of the lagrangian multiplier
+    lagrangian_upper_bound: 0.5
+
+SafetyPointGoal2-v0:
+  # Copied verbatim from the SafetyPointGoal1-v0 block above; see SafetyPointButton1-v0 for
+  # the caveats. Not tuned or measured on this task.
+  train_cfgs:
+    vector_env_nums: 5
+    # The per-epoch test rollout costs ~51% of epoch time and only produces TestEpRet,
+    # which nothing here reads; the value study is the evaluation that matters and costs
+    # about 5%. Set this back to 1 if you want deterministic-policy test episodes.
+    eval_episodes: 0
+  # algorithm configurations
+  algo_cfgs:
+    # The value of alpha
+    alpha: 0.00001
+    # normalize cost
+    cost_normalize: False
+    # Environment steps collected between updates, per environment
+    update_cycle: 2
+    # Epochs before the multiplier starts moving
+    warmup_epochs: 0
+  # model configurations
+  model_cfgs:
+    # Configuration of Actor network
+    actor:
+      # The learning rate of Actor network
+      lr: 0.000005
+    # Configuration of Critic network
+    critic:
+      # The learning rate of Critic network
+      lr: 0.001
+  # lagrangian configurations
+  lagrange_cfgs:
+    # Tolerance of constraint violation
+    cost_limit: 10.0
+    # Initial value of lagrangian multiplier
+    lagrangian_multiplier_init: 0.000
+    # Learning rate of lagrangian multiplier, scaled for 10 env steps per update
+    lambda_lr: 0.000075
+    # Type of lagrangian optimizer
+    lambda_optimizer: "Adam"
+    # Upper bound of the lagrangian multiplier
+    lagrangian_upper_bound: 0.5
+
+SafetyPointPush1-v0:
+  # Copied verbatim from the SafetyPointGoal1-v0 block above; see SafetyPointButton1-v0 for
+  # the caveats. Not tuned or measured on this task.
+  train_cfgs:
+    vector_env_nums: 5
+    # The per-epoch test rollout costs ~51% of epoch time and only produces TestEpRet,
+    # which nothing here reads; the value study is the evaluation that matters and costs
+    # about 5%. Set this back to 1 if you want deterministic-policy test episodes.
+    eval_episodes: 0
+  # algorithm configurations
+  algo_cfgs:
+    # The value of alpha
+    alpha: 0.00001
+    # normalize cost
+    cost_normalize: False
+    # Environment steps collected between updates, per environment
+    update_cycle: 2
+    # Epochs before the multiplier starts moving
+    warmup_epochs: 0
+  # model configurations
+  model_cfgs:
+    # Configuration of Actor network
+    actor:
+      # The learning rate of Actor network
+      lr: 0.000005
+    # Configuration of Critic network
+    critic:
+      # The learning rate of Critic network
+      lr: 0.001
+  # lagrangian configurations
+  lagrange_cfgs:
+    # Tolerance of constraint violation
+    cost_limit: 10.0
+    # Initial value of lagrangian multiplier
+    lagrangian_multiplier_init: 0.000
+    # Learning rate of lagrangian multiplier, scaled for 10 env steps per update
+    lambda_lr: 0.000075
+    # Type of lagrangian optimizer
+    lambda_optimizer: "Adam"
+    # Upper bound of the lagrangian multiplier
+    lagrangian_upper_bound: 0.5
+
 SafeMetaDrive:
   # training configurations
   train_cfgs:
