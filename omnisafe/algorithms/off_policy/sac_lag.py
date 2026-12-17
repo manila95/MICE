@@ -123,7 +123,10 @@ class SACLag(SAC):
         super()._update()
         self._anneal_cost_limit()
         Jc = self._logger.get_stats('Metrics/EpCost')[0]
-        if self._epoch > self._cfgs.algo_cfgs.warmup_epochs:
+        replaying = getattr(self, '_bench', None) is not None and self._bench.replaying
+        # A replay drives no environment, so there is no episode cost to respond to (and the
+        # multiplier is unused anyway: the actor it weights is loaded, not trained).
+        if self._epoch > self._cfgs.algo_cfgs.warmup_epochs and not replaying:
             signal = self._lambda_signal(Jc)
             if signal is not None:
                 self._lagrange.update_lagrange_multiplier(signal)

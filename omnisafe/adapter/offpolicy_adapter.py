@@ -123,6 +123,9 @@ class OffPolicyAdapter(OnlineAdapter):
                 'act': act[w].detach().cpu().clone(),
                 'obs': self._current_obs[w].detach().cpu().clone(),
                 'traj': f'{w}:{int(self._episode_index[w])}',
+                # Where in the epoch's stream this pair sits (see omnisafe.utils.critic_bench).
+                'world': int(w),
+                'local_step': int(self._capture_step),
             })
 
     def eval_policy(  # pylint: disable=too-many-locals

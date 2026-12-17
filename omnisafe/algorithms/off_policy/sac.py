@@ -209,6 +209,12 @@ class SAC(DDPG):
         q1_value_r, q2_value_r = self._actor_critic.reward_critic(obs, action)
         return (self._alpha * log_prob - torch.min(q1_value_r, q2_value_r)).mean()
 
+    def _log_when_not_update_actor(self) -> None:
+        super()._log_when_not_update_actor()
+        self._logger.store({'Value/alpha': self._alpha})
+        if self._cfgs.algo_cfgs.auto_alpha:
+            self._logger.store({'Loss/alpha_loss': 0.0})
+
     def _log_when_not_update(self) -> None:
         """Log default value when not update."""
         super()._log_when_not_update()

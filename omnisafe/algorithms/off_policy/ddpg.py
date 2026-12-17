@@ -366,6 +366,13 @@ class DDPG(BaseAlgo):
             if self._sr_phi_objective != 'none':
                 self._logger.register_key('Loss/Loss_phi', delta=True)
 
+        from omnisafe.utils.critic_bench import bench_configured, bench_log_keys  # noqa: PLC0415
+
+        if bench_configured(self._cfgs):
+            # Scores of the critic benchmark, on the recorded evaluation pairs (Bench/*).
+            for key in bench_log_keys():
+                self._logger.register_key(key)
+
         self._logger.register_key('Time/Total')
         self._logger.register_key('Time/Rollout')
         self._logger.register_key('Time/Update')
@@ -375,6 +382,22 @@ class DDPG(BaseAlgo):
         # register environment specific keys
         for env_spec_key in self._env.env_spec_keys:
             self.logger.register_key(env_spec_key)
+
+    def _init_bench(self) -> None:
+        """Set up the critic benchmark (:mod:`omnisafe.utils.critic_bench`), if configured.
+
+        Either records this run's data, actors and Monte-Carlo evaluation sets, or replays a
+        recorded run with only the critics learning. Built on first use from :meth:`learn`
+        rather than in ``_init``: it writes under the logger's directory, and subclasses finish
+        their own ``_init`` / ``_init_log`` after this class's.
+        """
+        from omnisafe.utils.critic_bench import make_bench  # noqa: PLC0415
+
+        self._bench = make_bench(self)
+
+    def _log_when_not_update_actor(self) -> None:
+        """Stand-ins for what :meth:`_update_actor` logs, when a replay loads the actor instead."""
+        self._logger.store({'Loss/Loss_pi': 0.0})
 
     def learn(self) -> tuple[float, float, float]:
         """This is main function for algorithm update.
@@ -391,6 +414,7 @@ class DDPG(BaseAlgo):
             ep_len: average episode length in final epoch.
         """
         self._logger.log('INFO: Start training')
+        self._init_bench()
         start_time = time.time()
         step = 0
         for epoch in range(self._epochs):
@@ -408,6 +432,9 @@ class DDPG(BaseAlgo):
                     self._onpolicy_gen,
                 )
 
+            if self._bench is not None:
+                self._bench.begin_epoch(epoch)
+
             pbar = tqdm(
                 range(epoch * self._samples_per_epoch, (epoch + 1) * self._samples_per_epoch),
                 desc=f'Epoch {epoch}',
@@ -422,14 +449,17 @@ class DDPG(BaseAlgo):
                 if self._cfgs.algo_cfgs.use_exploration_noise:
                     self._actor_critic.actor.noise = self._cfgs.algo_cfgs.exploration_noise
 
-                # collect data from environment
-                self._env.rollout(
-                    rollout_step=self._update_cycle,
-                    agent=self._actor_critic,
-                    buffer=self._buf,
-                    logger=self._logger,
-                    use_rand_action=(step <= self._cfgs.algo_cfgs.start_learning_steps),
-                )
+                # collect data from environment (or, replaying a recorded run, from its stream)
+                if self._bench is not None and self._bench.replaying:
+                    self._bench.feed()
+                else:
+                    self._env.rollout(
+                        rollout_step=self._update_cycle,
+                        agent=self._actor_critic,
+                        buffer=self._buf,
+                        logger=self._logger,
+                        use_rand_action=(step <= self._cfgs.algo_cfgs.start_learning_steps),
+                    )
                 rollout_time += time.time() - rollout_start
 
                 # update parameters
@@ -467,6 +497,8 @@ class DDPG(BaseAlgo):
                     logger=self._logger,
                 )
             self._eval_value_function(epoch)
+            if self._bench is not None:
+                self._bench.end_epoch(epoch)
             eval_time = time.time() - eval_start
             print(f'Epoch {epoch} done — rollout: {rollout_time:.1f}s  update: {update_time:.1f}s  eval: {eval_time:.1f}s')
 
@@ -884,6 +916,9 @@ class DDPG(BaseAlgo):
         """
         if not getattr(self._cfgs.algo_cfgs, 'test_estimate', False):
             return
+        if getattr(self, '_bench', None) is not None and self._bench.replaying:
+            # No environment is being driven: the critics are scored on the recorded pairs.
+            return
         if not self._is_value_eval_epoch(epoch):
             return
         if (epoch + 1) * self._cfgs.algo_cfgs.steps_per_epoch <= (
@@ -1020,7 +1055,15 @@ class DDPG(BaseAlgo):
                     self._sgd_update_readout_weights()
 
             if self._update_count % self._cfgs.algo_cfgs.policy_delay == 0:
-                self._update_actor(obs)
+                bench = getattr(self, '_bench', None)
+                if bench is not None and bench.replaying:
+                    # The recorded actor takes the place of the actor update.
+                    bench.sync_actor(self._update_count)
+                    self._log_when_not_update_actor()
+                else:
+                    self._update_actor(obs)
+                    if bench is not None:
+                        bench.after_actor_update(self._update_count)
                 self._actor_critic.polyak_update(self._cfgs.algo_cfgs.polyak)
 
     def _freeze_phi(self) -> None:

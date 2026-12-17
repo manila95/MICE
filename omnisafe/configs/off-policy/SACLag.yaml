@@ -135,6 +135,43 @@ defaults:
     onpolicy_mc_window_epochs: 10
     onpolicy_mc_repeats: 10
     onpolicy_mc_tail_weight: 0.01
+    # Critic benchmark (omnisafe/utils/critic_bench.py): take the policy out of a critic
+    # comparison. bench_record (GPU env only) makes an ordinary run also write, under
+    # <log_dir>/bench/, every transition it stored, its actor every bench_actor_every updates,
+    # and -- every bench_eval_step_freq env steps -- (s, a) pairs with a Monte-Carlo reference
+    # for the policy frozen at that step. bench_replay_from: <that log_dir> then reruns the same
+    # algorithm with any critic settings, but with the buffer filled from the recorded stream and
+    # the actor loaded from the recorded snapshots: only the critics learn, every variant sees the
+    # same minibatches (the sampler is seeded by bench_seed), and each is scored on the same
+    # pairs (<log_dir>/bench_scores.jsonl, predictions in <log_dir>/bench_pred/). A replay needs
+    # no simulator, so it also runs on the CPU env class.
+    bench_record: False
+    bench_replay_from: null
+    bench_seed: 0
+    bench_actor_every: 100
+    # Evaluation pairs, per evaluation: bench_pairs_per_group in each of three groups (states
+    # uniform over the run so far + an action from the frozen actor; states from the last
+    # bench_recent_epochs epochs + such an action; states uniform over the run + the logged
+    # action), bench_repeats rollouts each, plus bench_action_pairs states rolled out from two
+    # sampled actions with bench_action_pair_repeats each. Half of every group is drawn from
+    # states with a cost in the next bench_near_cost_steps recorded steps; the stored weight
+    # undoes that. Rollouts run H steps, gamma^H <= bench_tail_weight, tail dropped.
+    # The pool the pairs are drawn from: bench_captures_per_epoch simulator snapshots per epoch,
+    # thinned to bench_pool_keep_per_epoch once an epoch is older than bench_recent_epochs.
+    bench_eval_step_freq: 100000
+    bench_pairs_per_group: 1000
+    bench_repeats: 10
+    bench_action_pairs: 200
+    bench_action_pair_repeats: 50
+    bench_near_cost_steps: 50
+    bench_tail_weight: 0.01
+    bench_captures_per_epoch: 300
+    bench_pool_keep_per_epoch: 50
+    bench_recent_epochs: 10
+    # The cost critic's own target bootstraps with the DETERMINISTIC next action, the reward
+    # critic's with a sampled one. False rolls the reference out with the stochastic policy (what
+    # actually runs); True with its mean.
+    bench_rollout_deterministic: False
     test_estimate: True
     # Complete episodes rolled out per evaluation, which is also how many s0 probes the
     # correlations are computed over. At 5 a single extreme probe dominates Pearson: one

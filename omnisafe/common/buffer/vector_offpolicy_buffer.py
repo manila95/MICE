@@ -133,11 +133,14 @@ class VectorOffPolicyBuffer(OffPolicyBuffer):
         """
         if batch_size is None:
             batch_size = self._batch_size
+        # A private generator (set by omnisafe.utils.critic_bench) makes the minibatch sequence
+        # independent of how much global randomness the rest of the update consumed.
         idx = torch.randint(
             0,
             self._size,
             (batch_size * self._num_envs,),
             device=self._device,
+            generator=getattr(self, '_generator', None),
         )
         env_idx = torch.arange(self._num_envs, device=self._device).repeat(batch_size)
         return {key: value[idx, env_idx] for key, value in self.data.items()}
